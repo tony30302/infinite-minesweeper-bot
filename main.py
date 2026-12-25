@@ -456,6 +456,8 @@ def auto_play(
     guess_count = 0
     consecutive_errors = 0
     bad_zoom_streak = 0
+    void_pans = 0
+    last_drag_dir = (1.0, 0.0)
     os.makedirs("logs", exist_ok=True)
     log_path = os.path.join("logs", f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
 
@@ -503,9 +505,10 @@ def auto_play(
                 top_hud_margin = max(4, 52 - capture_roi["top"])
                 grid, centers, tile_size = parse_board(img, top_margin=top_hud_margin, bottom_margin=4)
 
+                has_numbers = bool(((grid >= 1) & (grid <= 8)).any())
                 if zoom_cooldown > 0:
                     zoom_cooldown -= 1
-                if tile_size < 30.0 or tile_size > 52.0:
+                if has_numbers and (tile_size < 30.0 or tile_size > 52.0):
                     bad_zoom_streak += 1
                 else:
                     bad_zoom_streak = 0
@@ -619,9 +622,19 @@ def auto_play(
                 if spiral_leg_len > 6:
                     reset_spiral()
 
-                # Otherwise pan camera toward frontier (or spiral/rush search if no frontier visible)
-                chunk_step = max(340, int(tile_size * 28))  # ~3.5 8x8 chunks
-                if rush_vec is not None:
+                # Otherwise pan camera toward frontier (keeping overlap so we never overshoot into void)
+                overlap_step = max(240, int(tile_size * 12))  # ~1.5 8x8 chunks, keeps >50% screen overlap
+                if not has_numbers and not frontier:
+                    void_pans += 1
+                else:
+                    void_pans = 0
+
+                if void_pans >= 2:
+                    # Overshot into pure void -> step back toward last known board
+                    vx, vy = -last_drag_dir[0], -last_drag_dir[1]
+                    step_px = overlap_step
+                    print("[自動-防飛過頭] 偵測到連續空白區，往回退回前沿...")
+                elif rush_vec is not None:
                     rx, ry = rush_vec
                     if frontier:
                         # Prefer frontier cells furthest along rush_vec (top 35%)
@@ -637,11 +650,11 @@ def auto_play(
                         fdist = (vx ** 2 + vy ** 2) ** 0.5
                         proj = vx * rx + vy * ry
                         if fdist < 80 or proj < -40:
-                            # If frontier is behind us or already centered, keep pushing forward
+                            # If frontier is behind us or already centered, take a gentle forward step
                             vx, vy = rx, ry
-                            step_px = chunk_step
+                            step_px = overlap_step
                         else:
-                            step_px = max(340, min(int(fdist), chunk_step))
+                            step_px = max(240, min(int(fdist), overlap_step))
                     else:
                         # Alternate slight side offsets if stuck repeatedly while keeping forward rush
                         if no_progress_pans % 4 == 2:
@@ -650,7 +663,7 @@ def auto_play(
                             vx, vy = rx + (ry * 0.45), ry + (-rx * 0.45)
                         else:
                             vx, vy = rx, ry
-                        step_px = chunk_step
+                        step_px = overlap_step
                 elif frontier:
                     fx = sum(ox + centers[r][c][0] for r, c in frontier) / len(frontier)
                     fy = sum(oy + centers[r][c][1] for r, c in frontier) / len(frontier)
@@ -658,15 +671,17 @@ def auto_play(
                     fdist = (vx ** 2 + vy ** 2) ** 0.5
                     if fdist < 80:
                         vx, vy = next_spiral_dir()
-                        step_px = chunk_step
+                        step_px = overlap_step
                     else:
-                        step_px = max(340, min(int(fdist), chunk_step))
+                        step_px = max(240, min(int(fdist), overlap_step))
                 else:
                     vx, vy = next_spiral_dir()
-                    step_px = chunk_step
+                    step_px = overlap_step
 
                 print(f"[自動-移動視角] 往 ({vx:+.0f}, {vy:+.0f}) 拖曳 {step_px}px（約 {step_px / max(1.0, tile_size):.1f} 格）...")
                 safe_drag_camera(vx, vy, grid, centers, ox, oy, action_roi, step_px=step_px)
+                if void_pans < 2:
+                    last_drag_dir = (vx, vy)
                 no_progress_pans += 1
                 consecutive_errors = 0
                 last_bot_pos = pyautogui.position()
