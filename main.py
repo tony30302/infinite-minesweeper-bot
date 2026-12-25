@@ -443,6 +443,7 @@ def auto_play(
     loop_idx = 0
     guess_count = 0
     consecutive_errors = 0
+    bad_zoom_streak = 0
     os.makedirs("logs", exist_ok=True)
     log_path = os.path.join("logs", f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
 
@@ -492,9 +493,15 @@ def auto_play(
 
                 if zoom_cooldown > 0:
                     zoom_cooldown -= 1
-                if zoom_cooldown == 0 and (tile_size < 26.0 or tile_size > 52.0):
+                if tile_size < 30.0 or tile_size > 52.0:
+                    bad_zoom_streak += 1
+                else:
+                    bad_zoom_streak = 0
+                if zoom_cooldown == 0 and bad_zoom_streak >= 2:
+                    log_event(f"REZOOM trigger tile_size={tile_size:.1f}")
                     if not ensure_auto_zoom(action_roi, capture_roi):
                         break
+                    bad_zoom_streak = 0
                     zoom_cooldown = 15
                     last_bot_pos = pyautogui.position()
                     continue
