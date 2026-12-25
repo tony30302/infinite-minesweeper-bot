@@ -600,11 +600,11 @@ def auto_play(
                 acx = action_roi["left"] + action_roi["width"] / 2.0
                 acy = action_roi["top"] + action_roi["height"] / 2.0
 
-                # Only guess on low mine probability (<=15% anytime, or <=25% after >=2 pans)
+                # Only guess after panning >=2 times with no certain moves, and cap at <=22%
                 guess = best_guess_cell(grid, ignore_flags=ignore_flags)
                 if guess is not None and in_action_roi(ox + centers[guess[0][0]][guess[0][1]][0], oy + centers[guess[0][0]][guess[0][1]][1], action_roi):
                     (gr, gc), prob = guess
-                    if prob <= 0.15 or (no_progress_pans >= 2 and prob <= 0.25):
+                    if no_progress_pans >= 2 and prob <= 0.22:
                         guess_count += 1
                         msg = f"[自動-機率猜測] 無確定解，點最低地雷機率格 ({gr},{gc}) prob={prob:.1%}"
                         print(msg)
