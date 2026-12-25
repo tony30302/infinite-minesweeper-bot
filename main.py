@@ -1,5 +1,7 @@
 import argparse
 import ctypes
+from datetime import datetime
+import os
 import sys
 import time
 import winsound
@@ -439,6 +441,19 @@ def auto_play(
         spiral_legs_done = 0
 
     loop_idx = 0
+    guess_count = 0
+    consecutive_errors = 0
+    os.makedirs("logs", exist_ok=True)
+    log_path = os.path.join("logs", f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+
+    def log_event(msg: str) -> None:
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+        except Exception:
+            pass
+
+    log_event("START auto_play")
     # Prevent Windows sleep / screen-off during long unattended runs
     ES_CONTINUOUS = 0x80000000
     ES_SYSTEM_REQUIRED = 0x00000001
@@ -563,16 +578,20 @@ def auto_play(
                 acx = action_roi["left"] + action_roi["width"] / 2.0
                 acy = action_roi["top"] + action_roi["height"] / 2.0
 
-                # If we already panned >= 2 times without finding certain moves, make a lowest-prob guess!
+                # Only guess on low mine probability (<=15% anytime, or <=25% after >=2 pans)
                 guess = best_guess_cell(grid, ignore_flags=ignore_flags)
                 if guess is not None and in_action_roi(ox + centers[guess[0][0]][guess[0][1]][0], oy + centers[guess[0][0]][guess[0][1]][1], action_roi):
                     (gr, gc), prob = guess
-                    if prob <= 0.35 or no_progress_pans >= 2:
-                        print(f"[自動-機率猜測] 無確定解，點最低地雷機率格 ({gr},{gc}) prob={prob:.1%}")
+                    if prob <= 0.15 or (no_progress_pans >= 2 and prob <= 0.25):
+                        guess_count += 1
+                        msg = f"[自動-機率猜測] 無確定解，點最低地雷機率格 ({gr},{gc}) prob={prob:.1%}"
+                        print(msg)
+                        log_event(msg)
                         cx, cy = centers[gr][gc]
                         safe_click(ox + cx, oy + cy, button="left", slow=True)
                         total_clicks += 1
                         no_progress_pans = 0
+                        consecutive_errors = 0
                         last_bot_pos = pyautogui.position()
                         time.sleep(0.45)
                         continue
@@ -600,13 +619,27 @@ def auto_play(
                 print(f"[自動-移動視角] 往 ({vx:+.0f}, {vy:+.0f}) 拖曳 {step_px}px（約 {step_px / max(1.0, tile_size):.1f} 格）...")
                 safe_drag_camera(vx, vy, grid, centers, ox, oy, action_roi, step_px=step_px)
                 no_progress_pans += 1
+                consecutive_errors = 0
                 last_bot_pos = pyautogui.position()
                 time.sleep(0.35)
             except pyautogui.FailSafeException:
                 print("[緊急停止] 觸發滑鼠角落安全停止")
+                log_event("STOP failsafe")
                 break
             except Exception as exc:
-                print(f"[容錯恢復] 單輪發生異常 ({exc})，1 秒後繼續...")
+                consecutive_errors += 1
+                print(f"[容錯恢復 {consecutive_errors}/5] 單輪發生異常 ({exc})，1 秒後繼續...")
+                log_event(f"ERROR ({consecutive_errors}/5): {exc}")
+                if consecutive_errors >= 5:
+                    err_img_path = os.path.join("logs", f"err_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+                    try:
+                        err_img, _, _ = grab_screen(capture_roi)
+                        cv2.imwrite(err_img_path, err_img)
+                        print(f"[安全停止] 連續異常達 5 次，已保存現場截圖: {err_img_path}")
+                        log_event(f"STOP consecutive_errors=5 saved={err_img_path}")
+                    except Exception:
+                        print("[安全停止] 連續異常達 5 次，已停止")
+                    break
                 time.sleep(1.0)
     finally:
         try:
@@ -614,7 +647,10 @@ def auto_play(
         except Exception:
             pass
 
-    print(f"=== 全自動模式結束，共執行 {total_clicks} 次點擊 ===")
+    elapsed = time.time() - start_time
+    summary = f"=== 全自動模式結束，耗時 {elapsed:.1f}s，共執行 {total_clicks} 次點擊（猜測 {guess_count} 次） ==="
+    print(summary)
+    log_event(summary)
 
 
 def main():
@@ -645,7 +681,7 @@ def main():
     print(" [F4] 全自動模式：解題＋自動移動視角＋低機率破局")
     print(" [F5] 隱藏 / 顯示螢幕上的雙層框")
     print(" [F6] 排雷檢查：忽視舊旗子、開安全格並拔除錯旗")
-    print(" [F8] 純粹推圖：信任既有旗子、逐格點擊安全格")
+    print(" [F8] 純粹推圖：信任既有旗子、點擊安全格（支援點擊數字）")
     print(" [F7] 只看不點：截取辨識區畫面並輸出 debug_preview.png")
     print(" [F9] 緊急停止 / 退出程式")
     print("==============================================")

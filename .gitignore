@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
+logs/
 *.py[cod]
 *.png
 *.jpg
