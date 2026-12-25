@@ -57,6 +57,9 @@ class ROIOverlay:
         self.thickness = thickness
         self._visible = True
         self._root: tk.Tk | None = None
+        self._canvas: tk.Canvas | None = None
+        self._label_id: int | None = None
+        self._base_text = "藍虛線: 辨識區 | 綠實線: 操作區 (F5 隱藏/顯示)"
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -80,6 +83,7 @@ class ROIOverlay:
         root.geometry(f"{w}x{h}+{ox}+{oy}")
 
         canvas = tk.Canvas(root, width=w, height=h, bg=bg_key, highlightthickness=0)
+        self._canvas = canvas
         canvas.pack(fill="both", expand=True)
         t = self.thickness
 
@@ -108,11 +112,11 @@ class ROIOverlay:
             width=t,
         )
 
-        canvas.create_text(
+        self._label_id = canvas.create_text(
             pad_x,
             2,
             anchor="nw",
-            text="藍虛線: 辨識區 | 綠實線: 操作區 (F5 隱藏/顯示)",
+            text=self._base_text,
             fill=self.capture_color,
             font=("Microsoft JhengHei UI", 10, "bold"),
         )
@@ -138,3 +142,9 @@ class ROIOverlay:
             self._root.after(0, self._root.deiconify)
         else:
             self._root.after(0, self._root.withdraw)
+
+    def set_mode_label(self, mode_label: str):
+        if self._root is None or self._canvas is None or self._label_id is None:
+            return
+        text = f"{self._base_text} | F4方向: {mode_label} (F3 切換)"
+        self._root.after(0, lambda: self._canvas.itemconfigure(self._label_id, text=text))

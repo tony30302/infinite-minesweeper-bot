@@ -20,6 +20,15 @@ pyautogui.PAUSE = 0.0
 pyautogui.FAILSAFE = True
 
 
+DIRECTION_MODES: list[tuple[str, str, tuple[float, float] | None]] = [
+    ("spiral", "自由螺旋（四向探索）", None),
+    ("right", "往右衝刺（優先向右推進）", (1.0, 0.0)),
+    ("left", "往左衝刺（優先向左推進）", (-1.0, 0.0)),
+    ("up", "往上衝刺（優先向上推進）", (0.0, -1.0)),
+    ("down", "往下衝刺（優先向下推進）", (0.0, 1.0)),
+]
+
+
 def safe_click(x: int, y: int, button: str = "left", slow: bool = False):
     """Move to cell, hover briefly so the game registers target, click, then rest."""
     d = 0.045 if slow else 0.035
@@ -400,12 +409,15 @@ def auto_play(
     capture_roi: dict[str, int],
     max_seconds: float | None = None,
     ignore_flags: bool = True,
+    direction_mode: str = "spiral",
 ):
     """
     Near-full-auto loop: solves all certain moves, pans camera toward active
     frontier when stuck, and makes lowest-probability guesses when needed.
     """
-    print("\n=== 啟動 [全自動探索模式]（按住 F9 或移動滑鼠可隨時中斷）===")
+    mode_map = {k: (label, vec) for k, label, vec in DIRECTION_MODES}
+    mode_label, rush_vec = mode_map.get(direction_mode, mode_map["spiral"])
+    print(f"\n=== 啟動 [全自動探索模式 - {mode_label}]（按住 F9 或移動滑鼠可隨時中斷）===")
     if not ensure_auto_zoom(action_roi, capture_roi):
         return
     zoom_cooldown = 15
@@ -607,9 +619,39 @@ def auto_play(
                 if spiral_leg_len > 6:
                     reset_spiral()
 
-                # Otherwise pan camera toward frontier (or spiral search if no frontier visible)
+                # Otherwise pan camera toward frontier (or spiral/rush search if no frontier visible)
                 chunk_step = max(340, int(tile_size * 28))  # ~3.5 8x8 chunks
-                if frontier:
+                if rush_vec is not None:
+                    rx, ry = rush_vec
+                    if frontier:
+                        # Prefer frontier cells furthest along rush_vec (top 35%)
+                        scored = sorted(
+                            frontier,
+                            key=lambda rc: (ox + centers[rc[0]][rc[1]][0]) * rx + (oy + centers[rc[0]][rc[1]][1]) * ry,
+                            reverse=True,
+                        )
+                        top_k = scored[: max(1, len(scored) * 35 // 100)]
+                        fx = sum(ox + centers[r][c][0] for r, c in top_k) / len(top_k)
+                        fy = sum(oy + centers[r][c][1] for r, c in top_k) / len(top_k)
+                        vx, vy = fx - acx, fy - acy
+                        fdist = (vx ** 2 + vy ** 2) ** 0.5
+                        proj = vx * rx + vy * ry
+                        if fdist < 80 or proj < -40:
+                            # If frontier is behind us or already centered, keep pushing forward
+                            vx, vy = rx, ry
+                            step_px = chunk_step
+                        else:
+                            step_px = max(340, min(int(fdist), chunk_step))
+                    else:
+                        # Alternate slight side offsets if stuck repeatedly while keeping forward rush
+                        if no_progress_pans % 4 == 2:
+                            vx, vy = rx + (-ry * 0.45), ry + (rx * 0.45)
+                        elif no_progress_pans % 4 == 3:
+                            vx, vy = rx + (ry * 0.45), ry + (-rx * 0.45)
+                        else:
+                            vx, vy = rx, ry
+                        step_px = chunk_step
+                elif frontier:
                     fx = sum(ox + centers[r][c][0] for r, c in frontier) / len(frontier)
                     fy = sum(oy + centers[r][c][1] for r, c in frontier) / len(frontier)
                     vx, vy = fx - acx, fy - acy
@@ -665,6 +707,13 @@ def main():
     parser.add_argument("--test-image", type=str, help="對指定截圖進行離線辨識與解題測試（不點擊）")
     parser.add_argument("--out", type=str, default="test_output.png", help="測試預覽圖輸出路徑")
     parser.add_argument("--auto-test", type=float, default=0.0, help="自動試跑指定秒數後停止")
+    parser.add_argument(
+        "--dir",
+        type=str,
+        default=None,
+        choices=[m[0] for m in DIRECTION_MODES],
+        help="F4 全自動探索方向模式",
+    )
     args = parser.parse_args()
 
     if args.test_image:
@@ -675,16 +724,34 @@ def main():
     capture_roi = expand_roi(action_roi, margin=65)
 
     if args.auto_test > 0:
-        auto_play(action_roi, capture_roi, max_seconds=args.auto_test, ignore_flags=True)
+        auto_play(action_roi, capture_roi, max_seconds=args.auto_test, ignore_flags=True, direction_mode=args.dir or "spiral")
         return
 
+    mode_idx = 0
+    if args.dir is not None:
+        mode_idx = next((i for i, m in enumerate(DIRECTION_MODES) if m[0] == args.dir), 0)
+    else:
+        print("\n請選擇 [F4] 全自動推進方向（之後也可隨時按 F3 切換）：")
+        for idx, (_, label, _) in enumerate(DIRECTION_MODES, start=1):
+            print(f"  {idx}. {label}")
+        try:
+            choice = input("輸入編號 [1-5，直接按 Enter 預設 1]: ").strip()
+            if choice in ("1", "2", "3", "4", "5"):
+                mode_idx = int(choice) - 1
+        except EOFError:
+            pass
+
     overlay = ROIOverlay(action_roi, capture_roi)
+    time.sleep(0.15)
+    overlay.set_mode_label(DIRECTION_MODES[mode_idx][1])
 
     print("==============================================")
     print(" Infinite Minesweeper 半自動 / 全自動輔助工具")
     print(f" 操作框: X={action_roi['left']}, Y={action_roi['top']}, {action_roi['width']}x{action_roi['height']}")
     print(f" 辨識區: X={capture_roi['left']}, Y={capture_roi['top']}, {capture_roi['width']}x{capture_roi['height']}")
+    print(f" 目前 F4 方向: {DIRECTION_MODES[mode_idx][1]}")
     print("----------------------------------------------")
+    print(" [F3] 切換 F4 探索方向（螺旋 / 右 / 左 / 上 / 下）")
     print(" [F4] 全自動模式：解題＋自動移動視角＋低機率破局")
     print(" [F5] 隱藏 / 顯示螢幕上的雙層框")
     print(" [F6] 排雷檢查：忽視舊旗子、開安全格並拔除錯旗")
@@ -697,8 +764,18 @@ def main():
         if keyboard.is_pressed("f9"):
             print("已按 F9，程式結束。")
             break
-        if keyboard.is_pressed("f4"):
-            auto_play(action_roi, capture_roi, ignore_flags=True)
+        if keyboard.is_pressed("f3"):
+            mode_idx = (mode_idx + 1) % len(DIRECTION_MODES)
+            cur_label = DIRECTION_MODES[mode_idx][1]
+            overlay.set_mode_label(cur_label)
+            print(f"[方向切換] 目前 F4 模式: {cur_label}")
+            try:
+                winsound.Beep(650, 40)
+            except Exception:
+                pass
+            time.sleep(0.35)
+        elif keyboard.is_pressed("f4"):
+            auto_play(action_roi, capture_roi, ignore_flags=True, direction_mode=DIRECTION_MODES[mode_idx][0])
             time.sleep(0.4)
         elif keyboard.is_pressed("f5"):
             overlay.toggle()
