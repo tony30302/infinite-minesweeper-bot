@@ -166,6 +166,41 @@ def in_action_roi(x: int, y: int, action_roi: dict[str, int]) -> bool:
     )
 
 
+def plan_roi_open_clicks(
+    grid: np.ndarray,
+    centers,
+    ox: int,
+    oy: int,
+    action_roi: dict[str, int],
+    safe_moves: list[tuple[int, int]],
+    mine_moves: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], int]:
+    """
+    Use plan_fast_clicks to chord satisfied numbers inside action_roi and
+    return (open_clicks, chord_count).
+    """
+    chord_cells, rem_safe = plan_fast_clicks(grid, safe_moves, mine_moves)
+    in_roi_chords = [
+        rc for rc in chord_cells
+        if in_action_roi(ox + centers[rc[0]][rc[1]][0], oy + centers[rc[0]][rc[1]][1], action_roi)
+    ]
+    if len(in_roi_chords) < len(chord_cells):
+        safe_set = set(safe_moves)
+        rem_set = set(rem_safe)
+        rows, cols = grid.shape
+        dropped = set(chord_cells) - set(in_roi_chords)
+        for r, c in dropped:
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) in safe_set:
+                        rem_set.add((nr, nc))
+        rem_safe = sorted(rem_set)
+    return in_roi_chords + rem_safe, len(in_roi_chords)
+
+
 def run_once(
     action_roi: dict[str, int],
     capture_roi: dict[str, int],
@@ -210,12 +245,13 @@ def run_once(
     acy = action_roi["top"] + action_roi["height"] / 2.0
     dist_key = lambda rc: (ox + centers[rc[0]][rc[1]][0] - acx) ** 2 + (oy + centers[rc[0]][rc[1]][1] - acy) ** 2
     mine_moves.sort(key=dist_key)
-    safe_moves.sort(key=dist_key)
+    open_clicks, chord_count = plan_roi_open_clicks(grid, centers, ox, oy, action_roi, safe_moves, mine_moves)
+    open_clicks.sort(key=dist_key)
 
     mode_str = "排雷檢查" if ignore_flags else "快速推圖"
     print(
         f"[掃描完成 - {mode_str}] 網格: {grid.shape[0]}x{grid.shape[1]} (格寬 {tile_size:.1f}px) | "
-        f"安全格: {len(safe_moves)} | 確定地雷: {len(mine_moves)} | 錯旗: {len(bad_flags)}"
+        f"安全格: {len(safe_moves)} (點數字x{chord_count}) | 確定地雷: {len(mine_moves)} | 錯旗: {len(bad_flags)}"
     )
 
     if save_debug:
@@ -223,7 +259,7 @@ def run_once(
         cv2.imwrite("debug_preview.png", vis)
         print("[預覽圖已儲存] debug_preview.png")
 
-    if dry_run or (not safe_moves and not mine_moves):
+    if dry_run or (not open_clicks and not mine_moves):
         return 0, sig
 
     clicked = 0
@@ -240,8 +276,8 @@ def run_once(
         safe_click(ox + cx, oy + cy, button="right")
         clicked += 1
 
-    # Directly left-click each proven safe cell (no chording) for maximum safety
-    for r, c in safe_moves:
+    # Left-click chorded numbers + remaining single safe cells
+    for r, c in open_clicks:
         if keyboard.is_pressed("f9"):
             print("[緊急停止] 偵測到 F9")
             return clicked, sig
@@ -487,9 +523,11 @@ def auto_play(
                     acy = action_roi["top"] + action_roi["height"] / 2.0
                     dist_key = lambda rc: (ox + centers[rc[0]][rc[1]][0] - acx) ** 2 + (oy + centers[rc[0]][rc[1]][1] - acy) ** 2
                     mine_moves.sort(key=dist_key)
-                    safe_moves.sort(key=dist_key)
-                    print(f"[自動] 格寬={tile_size:.1f}px | 安全格={len(safe_moves)} | 地雷={len(mine_moves)}")
+                    open_clicks, chord_count = plan_roi_open_clicks(grid, centers, ox, oy, action_roi, safe_moves, mine_moves)
+                    open_clicks.sort(key=dist_key)
+                    print(f"[自動] 格寬={tile_size:.1f}px | 安全格={len(safe_moves)} (點數字x{chord_count}) | 地雷={len(mine_moves)}")
 
+                    mine_interrupted = False
                     for r, c in mine_moves:
                         if keyboard.is_pressed("f9"):
                             return
@@ -497,20 +535,22 @@ def auto_play(
                         if is_popup_open_fast(capture_roi):
                             pyautogui.press("esc")
                             time.sleep(0.25)
+                            mine_interrupted = True
                             break
                         safe_click(ox + cx, oy + cy, button="right", slow=True)
                         total_clicks += 1
 
-                    for r, c in safe_moves:
-                        if keyboard.is_pressed("f9"):
-                            return
-                        cx, cy = centers[r][c]
-                        if is_popup_open_fast(capture_roi):
-                            pyautogui.press("esc")
-                            time.sleep(0.25)
-                            break
-                        safe_click(ox + cx, oy + cy, button="left", slow=True)
-                        total_clicks += 1
+                    if not mine_interrupted:
+                        for r, c in open_clicks:
+                            if keyboard.is_pressed("f9"):
+                                return
+                            cx, cy = centers[r][c]
+                            if is_popup_open_fast(capture_roi):
+                                pyautogui.press("esc")
+                                time.sleep(0.25)
+                                break
+                            safe_click(ox + cx, oy + cy, button="left", slow=True)
+                            total_clicks += 1
 
                     no_progress_pans = 0
                     reset_spiral()
