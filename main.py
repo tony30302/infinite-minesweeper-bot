@@ -23,7 +23,7 @@ from solver import (
     plan_fast_clicks,
     solve_board,
 )
-from vision import EMPTY, UNKNOWN, draw_debug_overlay, find_popup_use_ticket_pos, find_tile_size, has_popup, parse_board
+from vision import EMPTY, UNKNOWN, classify_cell, draw_debug_overlay, find_popup_use_ticket_pos, find_tile_size, has_popup, parse_board
 
 pyautogui.PAUSE = 0.0
 pyautogui.FAILSAFE = True
@@ -759,9 +759,26 @@ def auto_play(
                 ]
                 if unlock_cooldown == 0 and padlocks_in_roi:
                     lx, ly = padlocks_in_roi[0]
-                    print(f"[自動解鎖] 點擊鎖區 ({ox + lx}, {oy + ly}) 準備使用鑰匙解鎖...")
-                    log_event(f"UNLOCK_CLICK ({ox + lx},{oy + ly})")
-                    safe_click(ox + lx, oy + ly, button="left", slow=True, speed_mult=speed_mult)
+                    # Prefer an actual UNOPENED cell inside the locked chunk (fallback to padlock center)
+                    ux, uy = ox + lx, oy + ly
+                    half_c = active_ts * 0.5
+                    chunk_r = active_ts * 4.2
+                    for ri in range(grid.shape[0]):
+                        found_unopened = False
+                        for ci in range(grid.shape[1]):
+                            cx, cy = centers[ri][ci]
+                            if abs(cx - lx) <= chunk_r and abs(cy - ly) <= chunk_r and in_action_roi(ox + cx, oy + cy, action_roi):
+                                x1, y1 = max(0, int(cx - half_c)), max(0, int(cy - half_c))
+                                x2, y2 = min(img.shape[1], int(cx + half_c)), min(img.shape[0], int(cy + half_c))
+                                if classify_cell(img[y1:y2, x1:x2]) == -1:  # UNOPENED
+                                    ux, uy = ox + cx, oy + cy
+                                    found_unopened = True
+                                    break
+                        if found_unopened:
+                            break
+                    print(f"[自動解鎖] 點擊鎖區未開格 ({ux}, {uy}) 準備使用鑰匙解鎖...")
+                    log_event(f"UNLOCK_CLICK ({ux},{uy})")
+                    safe_click(ux, uy, button="left", slow=True, speed_mult=speed_mult)
                     time.sleep(0.35)
                     if handle_popup_unlock(capture_roi, attempts=0):
                         log_event("UNLOCK_TICKET_USED")
