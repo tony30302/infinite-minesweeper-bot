@@ -1,6 +1,7 @@
 # Infinite Minesweeper 離線輔助工具
 
 專為 Steam 遊戲 **Infinite Minesweeper** 設計的離線視覺辨識與自動／半自動解題工具（零 API、純本地執行）。
+[English](README.md)
 
 ## Watch it play
 
