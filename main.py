@@ -576,11 +576,18 @@ def run_calibration_flow(
         prof = load_calibration_profile(win_rect, capture_roi)
         if prof is not None:
             try:
-                img, _, _ = grab_screen(capture_roi)
-                raw_ts, _, _ = find_tile_size(img)
-                if 24.0 <= raw_ts <= 70.0 and abs(raw_ts - prof["tile_size"]) / max(1.0, prof["tile_size"]) > 0.05:
+                mismatch_ts: list[float] = []
+                for idx in range(3):
+                    img, _, _ = grab_screen(capture_roi)
+                    raw_ts, _, _ = find_tile_size(img)
+                    if 24.0 <= raw_ts <= 70.0 and abs(raw_ts - prof["tile_size"]) / max(1.0, prof["tile_size"]) > 0.05:
+                        mismatch_ts.append(raw_ts)
+                    if idx < 2:
+                        time.sleep(0.08)
+                if len(mismatch_ts) >= 2:
+                    med_raw = float(np.median(mismatch_ts))
                     print(
-                        f"[裝置校準] 目前縮放 ({raw_ts:.1f}px) 與設定檔 ({prof['tile_size']:.1f}px) 不符，自動重新校準..."
+                        f"[裝置校準] 3 幀中有 {len(mismatch_ts)} 幀縮放 ({med_raw:.1f}px) 與設定檔 ({prof['tile_size']:.1f}px) 不符，自動重新校準..."
                     )
                     prof = None
             except Exception:
