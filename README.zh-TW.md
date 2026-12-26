@@ -31,15 +31,22 @@ Not AI. Just logic, constraints, and probability.
 - **`F8`**：純粹推圖（信任既有旗子、點擊安全格並支援點擊數字）
 - **`F9`**：緊急停止
 
-## 環境需求與安裝
+## 安裝與啟動（Windows）
 
-```bash
+1. 安裝 Python 3，安裝時勾選 **Add Python to PATH**
+2. 按 GitHub 的 **Code → Download ZIP**，解壓縮
+3. 在專案資料夾空白處按右鍵，選 **在終端機中開啟**
+4. 執行：
+
+```powershell
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-直接執行 `啟動輔助.bat` 或 `.venv\Scripts\python.exe main.py` 即可。
+5. 開啟遊戲並保持在前景
+6. 雙擊 `啟動輔助.bat`
+
+> 不需要執行 `activate`，可避免 PowerShell 執行原則阻擋。
 
 ## 離線測試
 
