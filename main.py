@@ -23,7 +23,7 @@ from solver import (
     plan_fast_clicks,
     solve_board,
 )
-from vision import EMPTY, UNKNOWN, draw_debug_overlay, find_tile_size, has_popup, parse_board
+from vision import EMPTY, UNKNOWN, draw_debug_overlay, find_popup_use_ticket_pos, find_tile_size, has_popup, parse_board
 
 pyautogui.PAUSE = 0.0
 pyautogui.FAILSAFE = True
@@ -302,6 +302,30 @@ def grab_screen(region=None) -> tuple[np.ndarray, int, int]:
         return img, target["left"], target["top"]
 
 
+def handle_popup_unlock(capture_roi: dict[str, int], img: np.ndarray | None = None, attempts: int = 0) -> bool:
+    """
+    If a Zone Unlock Ticket popup is open, click 'Use ticket' to unlock it
+    automatically (falls back to Esc only if repeated ticket clicks fail).
+    Returns True if a popup was handled.
+    """
+    if img is None:
+        img, ox, oy = grab_screen(capture_roi)
+    else:
+        ox, oy = capture_roi["left"], capture_roi["top"]
+    pos = find_popup_use_ticket_pos(img)
+    if pos is None:
+        return False
+    if attempts < 2:
+        bx, by = ox + pos[0], oy + pos[1]
+        print("[偵測到解鎖彈窗] 自動點擊 Use ticket 使用鑰匙解鎖")
+        safe_click(bx, by, button="left", slow=True)
+    else:
+        print("[解鎖彈窗未關閉] 改按 Esc 關閉")
+        pyautogui.press("esc")
+    time.sleep(0.35)
+    return True
+
+
 def is_popup_open_fast(capture_roi: dict[str, int]) -> bool:
     """Check capture_roi using has_popup (includes bounded gold-border check)."""
     img, _, _ = grab_screen(capture_roi)
@@ -365,9 +389,7 @@ def run_once(
     img, ox, oy = grab_screen(capture_roi)
 
     if has_popup(img) and not dry_run:
-        print("[偵測到彈窗] 自動按 Esc 關閉確認視窗")
-        pyautogui.press("esc")
-        time.sleep(0.25)
+        handle_popup_unlock(capture_roi, img=img)
         return 1, b"popup"
 
     top_hud_margin = max(4, 52 - capture_roi["top"])
@@ -423,9 +445,7 @@ def run_once(
             return clicked, sig
         cx, cy = centers[r][c]
         if (in_popup_zone(cx, cy, capture_roi) or clicked % 3 == 0) and is_popup_open_fast(capture_roi):
-            print("[點擊途中偵測到彈窗] 立即按 Esc 關閉並重新掃描")
-            pyautogui.press("esc")
-            time.sleep(0.25)
+            handle_popup_unlock(capture_roi)
             return clicked + 1, b"popup"
         safe_click(ox + cx, oy + cy, button="right")
         clicked += 1
@@ -437,9 +457,7 @@ def run_once(
             return clicked, sig
         cx, cy = centers[r][c]
         if (in_popup_zone(cx, cy, capture_roi) or clicked % 3 == 0) and is_popup_open_fast(capture_roi):
-            print("[點擊途中偵測到彈窗] 立即按 Esc 關閉並重新掃描")
-            pyautogui.press("esc")
-            time.sleep(0.25)
+            handle_popup_unlock(capture_roi)
             return clicked + 1, b"popup"
         safe_click(ox + cx, oy + cy, button="left")
         clicked += 1
@@ -610,6 +628,8 @@ def auto_play(
     same_sig_count = 0
     prev_unknown_count = 0
     unknown_spike_paused = False
+    popup_attempts = 0
+    unlock_cooldown = 0
     last_bot_pos = None
 
     def next_spiral_dir() -> tuple[float, float]:
@@ -679,12 +699,12 @@ def auto_play(
             try:
                 img, ox, oy = grab_screen(capture_roi)
                 if has_popup(img):
-                    print("[偵測到彈窗] 自動按 Esc 關閉")
-                    log_event("POPUP esc_close")
-                    pyautogui.press("esc")
-                    time.sleep(0.30)
+                    handle_popup_unlock(capture_roi, img=img, attempts=popup_attempts)
+                    popup_attempts += 1
+                    log_event(f"POPUP use_ticket attempt={popup_attempts}")
                     last_bot_pos = pyautogui.position()
                     continue
+                popup_attempts = 0
 
                 top_hud_margin = max(4, 52 - capture_roi["top"])
                 # Parse strictly using locked_tile_size (only phase x0, y0 is estimated per frame)
@@ -727,6 +747,33 @@ def auto_play(
                     state.zoom_cooldown = 15
                     state.bad_zoom_streak = 0
                     state.last_bad_zoom_ts = None
+                    last_bot_pos = pyautogui.position()
+                    continue
+
+                # Auto-unlock locked chunks using Zone Unlock Ticket so momentum is not broken
+                if unlock_cooldown > 0:
+                    unlock_cooldown -= 1
+                padlocks_in_roi = [
+                    (lx, ly) for lx, ly, _, _ in meta.get("padlocks", [])
+                    if in_action_roi(ox + lx, oy + ly, action_roi)
+                ]
+                if unlock_cooldown == 0 and padlocks_in_roi:
+                    lx, ly = padlocks_in_roi[0]
+                    print(f"[自動解鎖] 點擊鎖區 ({ox + lx}, {oy + ly}) 準備使用鑰匙解鎖...")
+                    log_event(f"UNLOCK_CLICK ({ox + lx},{oy + ly})")
+                    safe_click(ox + lx, oy + ly, button="left", slow=True, speed_mult=speed_mult)
+                    time.sleep(0.35)
+                    if handle_popup_unlock(capture_roi, attempts=0):
+                        log_event("UNLOCK_TICKET_USED")
+                        time.sleep(0.25)
+                        if is_popup_open_fast(capture_roi):
+                            # Out of tickets or still open -> close with Esc and back off
+                            handle_popup_unlock(capture_roi, attempts=2)
+                            unlock_cooldown = 100
+                        else:
+                            unlock_cooldown = 3
+                    else:
+                        unlock_cooldown = 5
                     last_bot_pos = pyautogui.position()
                     continue
 
@@ -808,9 +855,8 @@ def auto_play(
                             return
                         cx, cy = centers[r][c]
                         if is_popup_open_fast(capture_roi):
-                            log_event("POPUP_MID_MINE esc_close")
-                            pyautogui.press("esc")
-                            time.sleep(0.25)
+                            log_event("POPUP_MID_MINE use_ticket")
+                            handle_popup_unlock(capture_roi)
                             mine_interrupted = True
                             break
                         safe_click(ox + cx, oy + cy, button="right", slow=True, speed_mult=speed_mult)
@@ -823,9 +869,8 @@ def auto_play(
                                 return
                             cx, cy = centers[r][c]
                             if is_popup_open_fast(capture_roi):
-                                log_event("POPUP_MID_SAFE esc_close")
-                                pyautogui.press("esc")
-                                time.sleep(0.25)
+                                log_event("POPUP_MID_SAFE use_ticket")
+                                handle_popup_unlock(capture_roi)
                                 break
                             safe_click(ox + cx, oy + cy, button="left", slow=True, speed_mult=speed_mult)
                             total_clicks += 1

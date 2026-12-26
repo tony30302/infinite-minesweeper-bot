@@ -13,7 +13,7 @@ from solver import (
     plan_fast_clicks,
     solve_board,
 )
-from vision import EMPTY, FLAG, LOCKED, UNKNOWN, UNOPENED, detect_text_masks, has_popup, parse_board
+from vision import EMPTY, FLAG, LOCKED, UNKNOWN, UNOPENED, detect_text_masks, find_popup_use_ticket_pos, has_popup, parse_board
 
 
 class TestSolverAndVision(unittest.TestCase):
@@ -50,6 +50,17 @@ class TestSolverAndVision(unittest.TestCase):
         synth = np.full((600, 1000, 3), (36, 47, 56), dtype=np.uint8)
         synth[220:222, :] = (40, 170, 200)
         self.assertFalse(has_popup(synth))
+
+    def test_find_popup_use_ticket_pos_on_dialog(self):
+        img = np.zeros((525, 1024, 3), dtype=np.uint8)
+        img[200:340, 320:700] = (36, 47, 56)  # dark brown dialog
+        img[191, 320:700] = (40, 170, 200)    # top gold border
+        img[238, 320:700] = (40, 170, 200)    # divider gold line
+        pos = find_popup_use_ticket_pos(img)
+        self.assertIsNotNone(pos)
+        bx, by = pos
+        self.assertEqual(bx, 512)
+        self.assertTrue(290 <= by <= 350)
 
 
 class TestStabilitySpec(unittest.TestCase):
