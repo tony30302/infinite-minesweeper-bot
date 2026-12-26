@@ -750,15 +750,22 @@ def auto_play(
                     last_bot_pos = pyautogui.position()
                     continue
 
-                # Auto-unlock locked chunks using Zone Unlock Ticket so momentum is not broken
+                # Auto-unlock locked chunks (padlocks or visible MINE icons) immediately
+                # so dimmed/faded chunks are restored to full contrast right away.
                 if unlock_cooldown > 0:
                     unlock_cooldown -= 1
-                padlocks_in_roi = [
+                unlock_targets = [
                     (lx, ly) for lx, ly, _, _ in meta.get("padlocks", [])
                     if in_action_roi(ox + lx, oy + ly, action_roi)
                 ]
-                if unlock_cooldown == 0 and padlocks_in_roi:
-                    lx, ly = padlocks_in_roi[0]
+                if not unlock_targets:
+                    for mr, mc in zip(*np.where(grid == -4)):  # MINE
+                        mcx, mcy = centers[mr][mc]
+                        if in_action_roi(ox + mcx, oy + mcy, action_roi):
+                            unlock_targets.append((mcx, mcy))
+                            break
+                if unlock_cooldown == 0 and unlock_targets:
+                    lx, ly = unlock_targets[0]
                     # Prefer an actual UNOPENED cell inside the locked chunk (fallback to padlock center)
                     ux, uy = ox + lx, oy + ly
                     half_c = active_ts * 0.5
