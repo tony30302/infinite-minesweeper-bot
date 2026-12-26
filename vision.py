@@ -235,25 +235,26 @@ def detect_text_masks(img: np.ndarray, tile_size: float) -> list[tuple[int, int,
     b, g, r = img[:, :, 0].astype(np.int16), img[:, :, 1].astype(np.int16), img[:, :, 2].astype(np.int16)
     max_c = np.maximum(np.maximum(b, g), r)
     min_c = np.minimum(np.minimum(b, g), r)
-    # Crisp neutral white/light-gray text pixels
-    white_text = ((min_c >= 185) & ((max_c - min_c) <= 38)).astype(np.uint8) * 255
+    # Crisp neutral white/light-gray text pixels (exclude saturated colored digits 1..8)
+    white_text = ((min_c >= 195) & ((max_c - min_c) <= 30)).astype(np.uint8) * 255
+    colored_digit = ((max_c - min_c) > 55) & (max_c > 100)
 
-    kw = max(12, int(round(tile_size * 0.65)))
+    kw = max(12, int(round(tile_size * 0.60)))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 3))
     closed = cv2.morphologyEx(white_text, cv2.MORPH_CLOSE, kernel)
 
     num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed)
     pad = max(18, int(round(tile_size)))
-    min_w = max(64, int(round(tile_size * 2.4)))
-    max_h = max(44, int(round(tile_size * 1.35)))
+    min_w = max(72, int(round(tile_size * 2.4)))
+    max_h = max(32, int(round(tile_size * 0.95)))
     boxes: list[tuple[int, int, int, int]] = []
     for i in range(1, num_labels):
         x, y, w, h, area = stats[i]
         if w < min_w or h < 6 or h > max_h:
             continue
-        # Text bands are sparse horizontally (not solid white UI rectangles)
         raw_density = float((white_text[y : y + h, x : x + w] > 0).mean())
-        if 0.08 <= raw_density <= 0.65:
+        color_density = float(colored_digit[y : y + h, x : x + w].mean())
+        if 0.08 <= raw_density <= 0.55 and color_density <= 0.045:
             boxes.append((max(0, x - pad), max(0, y - pad), min(iw, x + w + pad), min(ih, y + h + pad)))
     return boxes
 

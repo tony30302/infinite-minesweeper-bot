@@ -56,6 +56,7 @@ class AutoPlayState:
     last_bad_zoom_ts: float | None = None
     zoom_cooldown: int = 15
     no_progress_pans: int = 0
+    void_hits_here: int = 0
 
     def check_raw_health(
         self, raw_ts: float, has_features: bool, in_void: bool
@@ -608,6 +609,7 @@ def auto_play(
     prev_sig = None
     same_sig_count = 0
     prev_unknown_count = 0
+    unknown_spike_paused = False
     last_bot_pos = None
 
     def next_spiral_dir() -> tuple[float, float]:
@@ -728,13 +730,15 @@ def auto_play(
                     last_bot_pos = pyautogui.position()
                     continue
 
-                # Pause clicking and re-capture if UNKNOWN spikes suddenly (e.g. popup/toast animation)
-                if unknown_count >= 16 or (prev_unknown_count > 0 and unknown_count - prev_unknown_count >= 8):
+                # Pause 1 frame if UNKNOWN spikes suddenly (e.g. toast animation), never loop infinitely
+                if not unknown_spike_paused and (unknown_count - prev_unknown_count >= 12):
                     log_event(f"UNKNOWN_SPIKE prev={prev_unknown_count} cur={unknown_count} text_masks={text_mask_count}")
                     prev_unknown_count = unknown_count
+                    unknown_spike_paused = True
                     time.sleep(0.35)
                     last_bot_pos = pyautogui.position()
                     continue
+                unknown_spike_paused = False
                 prev_unknown_count = unknown_count
 
                 bad_flags = find_bad_flags(grid) if ignore_flags else []
@@ -753,7 +757,8 @@ def auto_play(
 
                 if has_numbers or frontier:
                     if state.void_backtrack_count > 0 or state.void_spiral_count > 0:
-                        log_event(f"VOID_RECOVERED at loop={loop_idx} backtracks={state.void_backtrack_count} spirals={state.void_spiral_count}")
+                        state.void_hits_here += 1
+                        log_event(f"VOID_RECOVERED at loop={loop_idx} backtracks={state.void_backtrack_count} spirals={state.void_spiral_count} hits={state.void_hits_here}")
                     interior_ok = has_interior_frontier_cells(grid, frontier)
                     state.try_update_anchor(loop_idx, has_enough_features, interior_ok)
 
@@ -826,6 +831,7 @@ def auto_play(
                             total_clicks += 1
 
                     state.no_progress_pans = 0
+                    state.void_hits_here = 0
                     consecutive_errors = 0
                     reset_spiral()
                     last_bot_pos = pyautogui.position()
@@ -896,7 +902,12 @@ def auto_play(
                     )
                 elif rush_vec is not None:
                     rx, ry = rush_vec
-                    if frontier and state.no_progress_pans < 3:
+                    if state.void_hits_here >= 1:
+                        # Just recovered from void ahead -> slide perpendicular along frontier edge
+                        sign = 1.0 if (state.void_hits_here % 2 == 1) else -1.0
+                        vx, vy = -ry * sign, rx * sign
+                        step_px = normal_step
+                    elif frontier and state.no_progress_pans < 3:
                         scored = sorted(
                             frontier,
                             key=lambda rc: (ox + centers[rc[0]][rc[1]][0]) * rx + (oy + centers[rc[0]][rc[1]][1]) * ry,
