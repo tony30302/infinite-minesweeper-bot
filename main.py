@@ -753,12 +753,15 @@ def auto_play(
                 acx = action_roi["left"] + action_roi["width"] / 2.0
                 acy = action_roi["top"] + action_roi["height"] / 2.0
 
-                # Forbid guessing during void recovery; otherwise require >=2 pans and <=22%
+                # Forbid guessing during void recovery; otherwise:
+                # - Normal frontier: >=2 pans and prob <= 22%
+                # - Isolated leftover pocket (<=6 frontier cells): >=2 pans and prob <= 50%
                 if not in_void_now:
                     guess = best_guess_cell(grid, ignore_flags=ignore_flags)
                     if guess is not None and in_action_roi(ox + centers[guess[0][0]][guess[0][1]][0], oy + centers[guess[0][0]][guess[0][1]][1], action_roi):
                         (gr, gc), prob = guess
-                        if state.no_progress_pans >= 2 and prob <= 0.22:
+                        max_prob = 0.50 if len(frontier) <= 6 else 0.22
+                        if state.no_progress_pans >= 2 and prob <= max_prob:
                             guess_count += 1
                             msg = f"[自動-機率猜測] 無確定解，點最低地雷機率格 ({gr},{gc}) prob={prob:.1%}"
                             print(msg)
