@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 import calibration
-from main import AutoPlayState, SPEED_PRESETS, has_interior_frontier_cells
+from main import AutoPlayState, SPEED_PRESETS, build_ordered_click_plan, has_interior_frontier_cells
 from solver import (
     best_guess_cell,
     find_bad_flags,
@@ -156,6 +156,16 @@ class TestStabilitySpec(unittest.TestCase):
         grid_ok[5, 6] = UNOPENED
         grid_ok[4, 5] = 1
         self.assertTrue(is_isolated_interior_pocket(grid_ok, (5, 5)))
+
+    def test_9_safe_cells_open_before_non_chord_deduced_mines(self):
+        grid = np.full((6, 6), EMPTY, dtype=np.int8)
+        grid[2, 2] = 1
+        grid[2, 3] = UNOPENED
+        centers = [[(c * 40 + 20, r * 40 + 20) for c in range(6)] for r in range(6)]
+        roi = {"left": 0, "top": 0, "width": 240, "height": 240}
+        actions, _ = build_ordered_click_plan(grid, centers, 0, 0, roi, safe_moves=[(1, 1)], mine_moves=[(2, 3)])
+        self.assertEqual(actions[0], ((1, 1), "left"))
+        self.assertEqual(actions[1], ((2, 3), "right"))
 
 
 if __name__ == "__main__":

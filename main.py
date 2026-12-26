@@ -379,6 +379,75 @@ def plan_roi_open_clicks(
     return in_roi_chords + rem_safe, len(in_roi_chords)
 
 
+def build_ordered_click_plan(
+    grid: np.ndarray,
+    centers,
+    ox: int,
+    oy: int,
+    action_roi: dict[str, int],
+    safe_moves: list[tuple[int, int]],
+    mine_moves: list[tuple[int, int]],
+    prio_key=None,
+) -> tuple[list[tuple[tuple[int, int], str]], int]:
+    """
+    Order clicks so safe cells open FIRST (never batch-flagging all deduced
+    mines before opening any safe cells):
+    1. Direct single safe cells (left-click)
+    2. For each chord number: right-click only its required mines, then left-click chord
+    3. Any remaining non-chord deduced mines (right-click)
+    """
+    chord_cells, rem_safe = plan_fast_clicks(grid, safe_moves, mine_moves)
+    in_roi_chords = [
+        rc for rc in chord_cells
+        if in_action_roi(ox + centers[rc[0]][rc[1]][0], oy + centers[rc[0]][rc[1]][1], action_roi)
+    ]
+    if len(in_roi_chords) < len(chord_cells):
+        safe_set = set(safe_moves)
+        rem_set = set(rem_safe)
+        rows, cols = grid.shape
+        for r, c in set(chord_cells) - set(in_roi_chords):
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) in safe_set:
+                        rem_set.add((nr, nc))
+        rem_safe = sorted(rem_set)
+
+    if prio_key is not None:
+        rem_safe = sorted(rem_safe, key=prio_key)
+        in_roi_chords = sorted(in_roi_chords, key=prio_key)
+        mine_moves = sorted(mine_moves, key=prio_key)
+
+    actions: list[tuple[tuple[int, int], str]] = [(rc, "left") for rc in rem_safe]
+    mine_set = set(mine_moves)
+    flagged_done: set[tuple[int, int]] = set()
+    rows, cols = grid.shape
+
+    for cr, cc in in_roi_chords:
+        req_mines = []
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                if dr == 0 and dc == 0:
+                    continue
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) in mine_set and (nr, nc) not in flagged_done:
+                    req_mines.append((nr, nc))
+        if prio_key is not None:
+            req_mines.sort(key=prio_key)
+        for m_rc in req_mines:
+            actions.append((m_rc, "right"))
+            flagged_done.add(m_rc)
+        actions.append(((cr, cc), "left"))
+
+    for m_rc in mine_moves:
+        if m_rc not in flagged_done:
+            actions.append((m_rc, "right"))
+
+    return actions, len(in_roi_chords)
+
+
 def run_once(
     action_roi: dict[str, int],
     capture_roi: dict[str, int],
@@ -887,37 +956,22 @@ def auto_play(
                         )
                     else:
                         prio_key = dist_key
-                    mine_moves.sort(key=prio_key)
-                    open_clicks, chord_count = plan_roi_open_clicks(grid, centers, ox, oy, action_roi, safe_moves, mine_moves)
-                    open_clicks.sort(key=prio_key)
+                    actions, chord_count = build_ordered_click_plan(
+                        grid, centers, ox, oy, action_roi, safe_moves, mine_moves, prio_key=prio_key
+                    )
                     print(f"[自動] 格寬={active_ts:.1f}px | 安全格={len(safe_moves)} (點數字x{chord_count}) | 地雷={len(mine_moves)}")
 
-                    mine_interrupted = False
-                    for r, c in mine_moves:
+                    for (r, c), btn in actions:
                         if keyboard.is_pressed("f9"):
                             stop_reason = "hotkey_f9"
                             return
                         cx, cy = centers[r][c]
                         if is_popup_open_fast(capture_roi):
-                            log_event("POPUP_MID_MINE use_ticket")
+                            log_event("POPUP_MID_CLICK use_ticket")
                             handle_popup_unlock(capture_roi)
-                            mine_interrupted = True
                             break
-                        safe_click(ox + cx, oy + cy, button="right", slow=True, speed_mult=speed_mult)
+                        safe_click(ox + cx, oy + cy, button=btn, slow=True, speed_mult=speed_mult)
                         total_clicks += 1
-
-                    if not mine_interrupted:
-                        for r, c in open_clicks:
-                            if keyboard.is_pressed("f9"):
-                                stop_reason = "hotkey_f9"
-                                return
-                            cx, cy = centers[r][c]
-                            if is_popup_open_fast(capture_roi):
-                                log_event("POPUP_MID_SAFE use_ticket")
-                                handle_popup_unlock(capture_roi)
-                                break
-                            safe_click(ox + cx, oy + cy, button="left", slow=True, speed_mult=speed_mult)
-                            total_clicks += 1
 
                     state.no_progress_pans = 0
                     state.void_hits_here = 0
