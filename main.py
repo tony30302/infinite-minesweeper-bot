@@ -1,5 +1,6 @@
 import argparse
 import ctypes
+from dataclasses import dataclass
 from datetime import datetime
 import os
 import sys
@@ -28,10 +29,107 @@ DIRECTION_MODES: list[tuple[str, str, tuple[float, float] | None]] = [
     ("down", "往下衝刺（優先向下推進）", (0.0, 1.0)),
 ]
 
+SPEED_PRESETS: list[float] = [0.75, 1.0, 1.25, 1.5]
 
-def safe_click(x: int, y: int, button: str = "left", slow: bool = False):
-    """Move to cell, hover briefly so the game registers target, click, then rest."""
-    d = 0.045 if slow else 0.035
+
+@dataclass
+class AutoPlayState:
+    """Tracks validated tile size, relative camera offset, and void recovery state."""
+
+    last_valid_tile_size: float | None = None
+    camera: tuple[float, float] = (0.0, 0.0)
+    last_valid_camera: tuple[float, float] = (0.0, 0.0)
+    last_valid_loop: int = 0
+    void_pans: int = 0
+    void_backtrack_count: int = 0
+    void_spiral_count: int = 0
+    bad_zoom_streak: int = 0
+    last_bad_zoom_ts: float | None = None
+    zoom_cooldown: int = 15
+    no_progress_pans: int = 0
+
+    def validate_tile_size(
+        self, new_ts: float, has_features: bool, in_void: bool
+    ) -> tuple[float, bool, str | None]:
+        """
+        Validate newly measured tile_size against last_valid_tile_size.
+        Rejects frames without enough features, void/backtrack frames, and >20% jumps
+        (including ~2x / ~0.5x period misdetections).
+        Returns (active_tile_size, should_rezoom, reason_msg).
+        """
+        if in_void or not has_features:
+            self.bad_zoom_streak = 0
+            self.last_bad_zoom_ts = None
+            active = self.last_valid_tile_size if self.last_valid_tile_size is not None else new_ts
+            return active, False, ("REJECT_NO_FEATURES" if self.last_valid_tile_size is not None else None)
+
+        if self.last_valid_tile_size is not None:
+            diff_ratio = abs(new_ts - self.last_valid_tile_size) / max(1.0, self.last_valid_tile_size)
+            if diff_ratio > 0.20:
+                self.bad_zoom_streak = 0
+                self.last_bad_zoom_ts = None
+                return (
+                    self.last_valid_tile_size,
+                    False,
+                    f"REJECT_JUMP old={self.last_valid_tile_size:.1f} new={new_ts:.1f} diff={diff_ratio:.0%}",
+                )
+
+        if 30.0 <= new_ts <= 52.0:
+            self.last_valid_tile_size = new_ts
+            self.bad_zoom_streak = 0
+            self.last_bad_zoom_ts = None
+            return new_ts, False, None
+
+        if self.last_bad_zoom_ts is None or abs(new_ts - self.last_bad_zoom_ts) <= 3.0:
+            self.bad_zoom_streak += 1
+        else:
+            self.bad_zoom_streak = 1
+        self.last_bad_zoom_ts = new_ts
+        should_rezoom = self.zoom_cooldown == 0 and self.bad_zoom_streak >= 2
+        active = self.last_valid_tile_size if self.last_valid_tile_size is not None else new_ts
+        return active, should_rezoom, f"OUT_OF_RANGE ts={new_ts:.1f} streak={self.bad_zoom_streak}"
+
+    def mark_valid_anchor(self, loop_idx: int, tile_size: float | None = None) -> None:
+        self.camera = (0.0, 0.0)
+        self.last_valid_camera = (0.0, 0.0)
+        self.last_valid_loop = loop_idx
+        self.void_pans = 0
+        self.void_backtrack_count = 0
+        self.void_spiral_count = 0
+        if tile_size is not None:
+            self.last_valid_tile_size = tile_size
+
+    def record_drag(self, moved_x: float, moved_y: float) -> None:
+        self.camera = (self.camera[0] + moved_x, self.camera[1] + moved_y)
+
+    def plan_void_recovery_move(self, active_ts: float) -> tuple[str, tuple[float, float] | None, int]:
+        """
+        Plan bounded void recovery: up to 3 backtracks toward last_valid_camera,
+        then up to 4 small spiral steps around last_valid_camera, then stop.
+        """
+        if self.void_backtrack_count < 3:
+            self.void_backtrack_count += 1
+            bx = self.last_valid_camera[0] - self.camera[0]
+            by = self.last_valid_camera[1] - self.camera[1]
+            bdist = (bx ** 2 + by ** 2) ** 0.5
+            if bdist >= 40.0:
+                step_px = min(int(round(bdist)), max(240, int(active_ts * 12)))
+                return "backtrack", (bx, by), step_px
+
+        if self.void_spiral_count < 4:
+            small_dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+            vec = small_dirs[self.void_spiral_count % 4]
+            self.void_spiral_count += 1
+            step_px = max(200, int(active_ts * 8))
+            return "spiral", vec, step_px
+
+        return "stop", None, 0
+
+
+def safe_click(x: int, y: int, button: str = "left", slow: bool = False, speed_mult: float = 1.0):
+    """Move to cell, hover (>=0.02s) so the game registers target, click, then rest."""
+    base = 0.045 if slow else 0.035
+    d = max(0.02, base / max(0.5, speed_mult))
     pyautogui.moveTo(x, y, duration=d)
     time.sleep(d)
     pyautogui.click(x, y, button=button)
@@ -72,14 +170,16 @@ def safe_drag_camera(
     oy: int,
     action_roi: dict[str, int],
     step_px: int = 340,
-):
+    speed_mult: float = 1.0,
+) -> tuple[float, float]:
     """
     Drag the camera toward (dir_x, dir_y) in world space (meaning mouse drags
     in the opposite direction: (-dir_x, -dir_y)).
+    Returns actual world-space displacement (moved_x, moved_y).
     """
     norm = (dir_x ** 2 + dir_y ** 2) ** 0.5
     if norm < 1e-6:
-        return
+        return (0.0, 0.0)
     ux, uy = dir_x / norm, dir_y / norm
     # Clamp start/end inside action_roi with padding
     pad = 20
@@ -95,11 +195,15 @@ def safe_drag_camera(
         span_y / abs(uy) if abs(uy) > 1e-4 else 1e9,
     )
 
+    total_moved_x = 0.0
+    total_moved_y = 0.0
     remaining = float(step_px)
     first_leg = True
+    drag_dur = max(0.15, 0.30 / max(0.5, speed_mult))
+    post_wait = max(0.10, 0.20 / max(0.5, speed_mult))
     while remaining > 20.0:
         if keyboard.is_pressed("f9"):
-            return
+            return (total_moved_x, total_moved_y)
         leg_px = min(remaining, max_single)
         remaining -= leg_px
 
@@ -130,10 +234,14 @@ def safe_drag_camera(
         time.sleep(0.04)
         pyautogui.mouseDown(button="left")
         time.sleep(0.05)
-        pyautogui.moveTo(ex, ey, duration=0.30)
+        pyautogui.moveTo(ex, ey, duration=drag_dur)
         time.sleep(0.05)
         pyautogui.mouseUp(button="left")
-        time.sleep(0.20)
+        time.sleep(post_wait)
+
+        total_moved_x += float(sx - ex)
+        total_moved_y += float(sy - ey)
+    return (total_moved_x, total_moved_y)
 
 
 def find_game_window_rect():
@@ -410,6 +518,7 @@ def auto_play(
     max_seconds: float | None = None,
     ignore_flags: bool = True,
     direction_mode: str = "spiral",
+    speed_mult: float = 1.0,
 ):
     """
     Near-full-auto loop: solves all certain moves, pans camera toward active
@@ -417,17 +526,27 @@ def auto_play(
     """
     mode_map = {k: (label, vec) for k, label, vec in DIRECTION_MODES}
     mode_label, rush_vec = mode_map.get(direction_mode, mode_map["spiral"])
-    print(f"\n=== 啟動 [全自動探索模式 - {mode_label}]（按住 F9 或移動滑鼠可隨時中斷）===")
+    print(f"\n=== 啟動 [全自動探索模式 - {mode_label} | 速度 {speed_mult:.2g}x]（按住 F9 或移動滑鼠可隨時中斷）===")
     if not ensure_auto_zoom(action_roi, capture_roi):
         return
-    zoom_cooldown = 15
+
+    state = AutoPlayState()
+    # Seed last_valid_tile_size from initial zoomed frame if features exist
+    try:
+        init_img, _, _ = grab_screen(capture_roi)
+        top_hud_margin = max(4, 52 - capture_roi["top"])
+        init_grid, _, init_ts = parse_board(init_img, top_margin=top_hud_margin, bottom_margin=4)
+        if int(((init_grid >= 1) & (init_grid <= 8)).sum()) >= 4 and 28.0 <= init_ts <= 56.0:
+            state.last_valid_tile_size = init_ts
+    except Exception:
+        pass
+
     start_time = time.time()
     search_dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
     dir_idx = 0
     spiral_leg_len = 1
     spiral_leg_step = 0
     spiral_legs_done = 0
-    no_progress_pans = 0
     total_clicks = 0
     prev_sig = None
     same_sig_count = 0
@@ -455,9 +574,7 @@ def auto_play(
     loop_idx = 0
     guess_count = 0
     consecutive_errors = 0
-    bad_zoom_streak = 0
-    void_pans = 0
-    last_drag_dir = (1.0, 0.0)
+    stop_reason = "completed"
     os.makedirs("logs", exist_ok=True)
     log_path = os.path.join("logs", f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
 
@@ -468,7 +585,7 @@ def auto_play(
         except Exception:
             pass
 
-    log_event("START auto_play")
+    log_event(f"START auto_play mode={direction_mode} speed={speed_mult:.2g}x init_ts={state.last_valid_tile_size}")
     # Prevent Windows sleep / screen-off during long unattended runs
     ES_CONTINUOUS = 0x80000000
     ES_SYSTEM_REQUIRED = 0x00000001
@@ -481,14 +598,17 @@ def auto_play(
     try:
         while True:
             if max_seconds is not None and (time.time() - start_time) >= max_seconds:
+                stop_reason = f"max_seconds={max_seconds}"
                 print(f"=== 已達測試時間上限 ({max_seconds}s)，自動停止 ===")
                 break
             if keyboard.is_pressed("f9"):
+                stop_reason = "hotkey_f9"
                 print("[緊急停止] 偵測到 F9")
                 break
             if last_bot_pos is not None:
                 cur_pos = pyautogui.position()
                 if abs(cur_pos.x - last_bot_pos.x) > 35 or abs(cur_pos.y - last_bot_pos.y) > 35:
+                    stop_reason = "manual_mouse_move"
                     print("=== 偵測到手動移動滑鼠，立即暫停 ===")
                     break
 
@@ -497,27 +617,42 @@ def auto_play(
                 img, ox, oy = grab_screen(capture_roi)
                 if has_popup(img):
                     print("[偵測到彈窗] 自動按 Esc 關閉")
+                    log_event("POPUP esc_close")
                     pyautogui.press("esc")
                     time.sleep(0.30)
                     last_bot_pos = pyautogui.position()
                     continue
 
                 top_hud_margin = max(4, 52 - capture_roi["top"])
-                grid, centers, tile_size = parse_board(img, top_margin=top_hud_margin, bottom_margin=4)
+                grid, centers, raw_ts = parse_board(img, top_margin=top_hud_margin, bottom_margin=4)
 
-                has_numbers = bool(((grid >= 1) & (grid <= 8)).any())
-                if zoom_cooldown > 0:
-                    zoom_cooldown -= 1
-                if has_numbers and (tile_size < 30.0 or tile_size > 52.0):
-                    bad_zoom_streak += 1
-                else:
-                    bad_zoom_streak = 0
-                if zoom_cooldown == 0 and bad_zoom_streak >= 2:
-                    log_event(f"REZOOM trigger tile_size={tile_size:.1f}")
+                num_count = int(((grid >= 1) & (grid <= 8)).sum())
+                frontier = find_frontier_cells(grid)
+                has_numbers = num_count > 0
+                has_enough_features = num_count >= 4 or (has_numbers and len(frontier) >= 2)
+                in_void_now = (not has_numbers and not frontier) or state.void_backtrack_count > 0 or state.void_spiral_count > 0
+
+                if state.zoom_cooldown > 0:
+                    state.zoom_cooldown -= 1
+
+                active_ts, should_rezoom, zoom_msg = state.validate_tile_size(
+                    raw_ts, has_features=has_enough_features, in_void=in_void_now
+                )
+                if zoom_msg:
+                    log_event(f"ZOOM_GUARD {zoom_msg} active_ts={active_ts:.1f}")
+                    if zoom_msg.startswith("REJECT_JUMP"):
+                        print(f"[格寬防呆] 拒絕跳變 {raw_ts:.1f}px，沿用 {active_ts:.1f}px")
+
+                if should_rezoom and not in_void_now:
+                    msg = f"REZOOM trigger raw_ts={raw_ts:.1f} old_valid={state.last_valid_tile_size}"
+                    print(f"[自動縮放] 連續兩幀格寬超出範圍 ({raw_ts:.1f}px)，重新調整...")
+                    log_event(msg)
                     if not ensure_auto_zoom(action_roi, capture_roi):
+                        stop_reason = "hotkey_f9_during_rezoom"
                         break
-                    bad_zoom_streak = 0
-                    zoom_cooldown = 15
+                    state.zoom_cooldown = 15
+                    state.bad_zoom_streak = 0
+                    state.last_bad_zoom_ts = None
                     last_bot_pos = pyautogui.position()
                     continue
 
@@ -528,24 +663,38 @@ def auto_play(
                 safe_moves = [(r, c) for r, c in safe_moves if in_action_roi(ox + centers[r][c][0], oy + centers[r][c][1], action_roi)]
                 mine_moves = [(r, c) for r, c in mine_moves if in_action_roi(ox + centers[r][c][0], oy + centers[r][c][1], action_roi)]
 
+                log_event(
+                    f"SCAN #{loop_idx} raw_ts={raw_ts:.1f} active_ts={active_ts:.1f} "
+                    f"nums={num_count} frontier={len(frontier)} safe={len(safe_moves)} mine={len(mine_moves)} "
+                    f"cam=({state.camera[0]:+.0f},{state.camera[1]:+.0f})"
+                )
+
+                if has_enough_features or frontier:
+                    if state.void_backtrack_count > 0 or state.void_spiral_count > 0:
+                        log_event(f"VOID_RECOVERED at loop={loop_idx} backtracks={state.void_backtrack_count} spirals={state.void_spiral_count}")
+                    state.mark_valid_anchor(loop_idx, active_ts if has_enough_features else None)
+
                 if loop_idx == 1 or loop_idx % 20 == 0:
-                    vis = draw_debug_overlay(img, grid, centers, tile_size, safe_moves, mine_moves)
+                    vis = draw_debug_overlay(img, grid, centers, active_ts, safe_moves, mine_moves)
                     cv2.imwrite("debug_preview.png", vis)
 
                 if bad_flags:
                     print(f"[自動] 拔除錯旗: {len(bad_flags)}")
+                    log_event(f"UNFLAG count={len(bad_flags)}")
                     for r, c in bad_flags:
                         if keyboard.is_pressed("f9"):
+                            stop_reason = "hotkey_f9"
                             return
                         cx, cy = centers[r][c]
-                        safe_click(ox + cx, oy + cy, button="right", slow=True)
+                        safe_click(ox + cx, oy + cy, button="right", slow=True, speed_mult=speed_mult)
                         total_clicks += 1
-                    no_progress_pans = 0
+                    state.no_progress_pans = 0
                     prev_sig = None
                     same_sig_count = 0
+                    consecutive_errors = 0
                     reset_spiral()
                     last_bot_pos = pyautogui.position()
-                    time.sleep(0.45)
+                    time.sleep(max(0.20, 0.45 / speed_mult))
                     continue
 
                 cur_sig = grid.tobytes()
@@ -562,82 +711,96 @@ def auto_play(
                     mine_moves.sort(key=dist_key)
                     open_clicks, chord_count = plan_roi_open_clicks(grid, centers, ox, oy, action_roi, safe_moves, mine_moves)
                     open_clicks.sort(key=dist_key)
-                    print(f"[自動] 格寬={tile_size:.1f}px | 安全格={len(safe_moves)} (點數字x{chord_count}) | 地雷={len(mine_moves)}")
+                    print(f"[自動] 格寬={active_ts:.1f}px | 安全格={len(safe_moves)} (點數字x{chord_count}) | 地雷={len(mine_moves)}")
 
                     mine_interrupted = False
                     for r, c in mine_moves:
                         if keyboard.is_pressed("f9"):
+                            stop_reason = "hotkey_f9"
                             return
                         cx, cy = centers[r][c]
                         if is_popup_open_fast(capture_roi):
+                            log_event("POPUP_MID_MINE esc_close")
                             pyautogui.press("esc")
                             time.sleep(0.25)
                             mine_interrupted = True
                             break
-                        safe_click(ox + cx, oy + cy, button="right", slow=True)
+                        safe_click(ox + cx, oy + cy, button="right", slow=True, speed_mult=speed_mult)
                         total_clicks += 1
 
                     if not mine_interrupted:
                         for r, c in open_clicks:
                             if keyboard.is_pressed("f9"):
+                                stop_reason = "hotkey_f9"
                                 return
                             cx, cy = centers[r][c]
                             if is_popup_open_fast(capture_roi):
+                                log_event("POPUP_MID_SAFE esc_close")
                                 pyautogui.press("esc")
                                 time.sleep(0.25)
                                 break
-                            safe_click(ox + cx, oy + cy, button="left", slow=True)
+                            safe_click(ox + cx, oy + cy, button="left", slow=True, speed_mult=speed_mult)
                             total_clicks += 1
 
-                    no_progress_pans = 0
+                    state.no_progress_pans = 0
+                    consecutive_errors = 0
                     reset_spiral()
                     last_bot_pos = pyautogui.position()
-                    time.sleep(0.45)
+                    time.sleep(max(0.20, 0.45 / speed_mult))
                     continue
 
                 # No 100% certain moves in action_roi -> decide whether to guess or pan
-                frontier = find_frontier_cells(grid)
                 acx = action_roi["left"] + action_roi["width"] / 2.0
                 acy = action_roi["top"] + action_roi["height"] / 2.0
 
-                # Only guess after panning >=2 times with no certain moves, and cap at <=22%
-                guess = best_guess_cell(grid, ignore_flags=ignore_flags)
-                if guess is not None and in_action_roi(ox + centers[guess[0][0]][guess[0][1]][0], oy + centers[guess[0][0]][guess[0][1]][1], action_roi):
-                    (gr, gc), prob = guess
-                    if no_progress_pans >= 2 and prob <= 0.22:
-                        guess_count += 1
-                        msg = f"[自動-機率猜測] 無確定解，點最低地雷機率格 ({gr},{gc}) prob={prob:.1%}"
-                        print(msg)
-                        log_event(msg)
-                        cx, cy = centers[gr][gc]
-                        safe_click(ox + cx, oy + cy, button="left", slow=True)
-                        total_clicks += 1
-                        no_progress_pans = 0
-                        consecutive_errors = 0
-                        last_bot_pos = pyautogui.position()
-                        time.sleep(0.45)
-                        continue
+                # Forbid guessing during void recovery; otherwise require >=2 pans and <=22%
+                if not in_void_now:
+                    guess = best_guess_cell(grid, ignore_flags=ignore_flags)
+                    if guess is not None and in_action_roi(ox + centers[guess[0][0]][guess[0][1]][0], oy + centers[guess[0][0]][guess[0][1]][1], action_roi):
+                        (gr, gc), prob = guess
+                        if state.no_progress_pans >= 2 and prob <= 0.22:
+                            guess_count += 1
+                            msg = f"[自動-機率猜測] 無確定解，點最低地雷機率格 ({gr},{gc}) prob={prob:.1%}"
+                            print(msg)
+                            log_event(f"GUESS ({gr},{gc}) prob={prob:.1%}")
+                            cx, cy = centers[gr][gc]
+                            safe_click(ox + cx, oy + cy, button="left", slow=True, speed_mult=speed_mult)
+                            total_clicks += 1
+                            state.no_progress_pans = 0
+                            consecutive_errors = 0
+                            last_bot_pos = pyautogui.position()
+                            time.sleep(max(0.20, 0.45 / speed_mult))
+                            continue
 
-                # Cap spiral radius so it does not wander infinitely far into blank space
                 if spiral_leg_len > 6:
                     reset_spiral()
 
-                # Otherwise pan camera toward frontier (keeping overlap so we never overshoot into void)
-                overlap_step = max(240, int(tile_size * 12))  # ~1.5 8x8 chunks, keeps >50% screen overlap
+                # Always use validated last_valid_tile_size (active_ts) for drag distance
+                overlap_step = max(240, int(active_ts * 12))
                 if not has_numbers and not frontier:
-                    void_pans += 1
+                    state.void_pans += 1
                 else:
-                    void_pans = 0
+                    state.void_pans = 0
 
-                if void_pans >= 2:
-                    # Overshot into pure void -> step back toward last known board
-                    vx, vy = -last_drag_dir[0], -last_drag_dir[1]
-                    step_px = overlap_step
-                    print("[自動-防飛過頭] 偵測到連續空白區，往回退回前沿...")
+                if state.void_pans >= 2 or state.void_backtrack_count > 0 or state.void_spiral_count > 0:
+                    action, vec, step_px = state.plan_void_recovery_move(active_ts)
+                    if action == "stop" or vec is None:
+                        void_img_path = os.path.join("logs", f"void_stop_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+                        cv2.imwrite(void_img_path, img)
+                        stop_reason = f"void_recovery_exhausted saved={void_img_path}"
+                        print(f"[安全停止] 空白區退回與小範圍搜尋均失敗，已保存截圖: {void_img_path}")
+                        log_event(f"STOP {stop_reason}")
+                        break
+                    vx, vy = vec
+                    print(f"[自動-空白恢復:{action}] 退回 {state.void_backtrack_count}/3 螺旋 {state.void_spiral_count}/4 往 ({vx:+.0f},{vy:+.0f}) 拖曳 {step_px}px")
+                    log_event(
+                        f"VOID action={action} pans={state.void_pans} backtrack={state.void_backtrack_count}/3 "
+                        f"spiral={state.void_spiral_count}/4 vec=({vx:+.1f},{vy:+.1f}) step={step_px}px "
+                        f"cam=({state.camera[0]:+.0f},{state.camera[1]:+.0f})"
+                    )
                 elif rush_vec is not None:
                     rx, ry = rush_vec
                     if frontier:
-                        # Prefer frontier cells furthest along rush_vec (top 35%)
                         scored = sorted(
                             frontier,
                             key=lambda rc: (ox + centers[rc[0]][rc[1]][0]) * rx + (oy + centers[rc[0]][rc[1]][1]) * ry,
@@ -650,16 +813,14 @@ def auto_play(
                         fdist = (vx ** 2 + vy ** 2) ** 0.5
                         proj = vx * rx + vy * ry
                         if fdist < 80 or proj < -40:
-                            # If frontier is behind us or already centered, take a gentle forward step
                             vx, vy = rx, ry
                             step_px = overlap_step
                         else:
                             step_px = max(240, min(int(fdist), overlap_step))
                     else:
-                        # Alternate slight side offsets if stuck repeatedly while keeping forward rush
-                        if no_progress_pans % 4 == 2:
+                        if state.no_progress_pans % 4 == 2:
                             vx, vy = rx + (-ry * 0.45), ry + (rx * 0.45)
-                        elif no_progress_pans % 4 == 3:
+                        elif state.no_progress_pans % 4 == 3:
                             vx, vy = rx + (ry * 0.45), ry + (-rx * 0.45)
                         else:
                             vx, vy = rx, ry
@@ -678,15 +839,22 @@ def auto_play(
                     vx, vy = next_spiral_dir()
                     step_px = overlap_step
 
-                print(f"[自動-移動視角] 往 ({vx:+.0f}, {vy:+.0f}) 拖曳 {step_px}px（約 {step_px / max(1.0, tile_size):.1f} 格）...")
-                safe_drag_camera(vx, vy, grid, centers, ox, oy, action_roi, step_px=step_px)
-                if void_pans < 2:
-                    last_drag_dir = (vx, vy)
-                no_progress_pans += 1
+                cam_before = state.camera
+                print(f"[自動-移動視角] 往 ({vx:+.0f}, {vy:+.0f}) 拖曳 {step_px}px（約 {step_px / max(1.0, active_ts):.1f} 格）...")
+                moved_x, moved_y = safe_drag_camera(
+                    vx, vy, grid, centers, ox, oy, action_roi, step_px=step_px, speed_mult=speed_mult
+                )
+                state.record_drag(moved_x, moved_y)
+                log_event(
+                    f"MOVE dir=({vx:+.1f},{vy:+.1f}) step={step_px}px ({step_px / max(1.0, active_ts):.1f}tiles) "
+                    f"moved=({moved_x:+.0f},{moved_y:+.0f}) cam=({cam_before[0]:+.0f},{cam_before[1]:+.0f})->({state.camera[0]:+.0f},{state.camera[1]:+.0f})"
+                )
+                state.no_progress_pans += 1
                 consecutive_errors = 0
                 last_bot_pos = pyautogui.position()
-                time.sleep(0.35)
+                time.sleep(max(0.18, 0.35 / speed_mult))
             except pyautogui.FailSafeException:
+                stop_reason = "failsafe_corner"
                 print("[緊急停止] 觸發滑鼠角落安全停止")
                 log_event("STOP failsafe")
                 break
@@ -699,9 +867,11 @@ def auto_play(
                     try:
                         err_img, _, _ = grab_screen(capture_roi)
                         cv2.imwrite(err_img_path, err_img)
+                        stop_reason = f"consecutive_errors=5 saved={err_img_path}"
                         print(f"[安全停止] 連續異常達 5 次，已保存現場截圖: {err_img_path}")
-                        log_event(f"STOP consecutive_errors=5 saved={err_img_path}")
+                        log_event(f"STOP {stop_reason}")
                     except Exception:
+                        stop_reason = "consecutive_errors=5"
                         print("[安全停止] 連續異常達 5 次，已停止")
                     break
                 time.sleep(1.0)
@@ -712,7 +882,7 @@ def auto_play(
             pass
 
     elapsed = time.time() - start_time
-    summary = f"=== 全自動模式結束，耗時 {elapsed:.1f}s，共執行 {total_clicks} 次點擊（猜測 {guess_count} 次） ==="
+    summary = f"=== 全自動模式結束 ({stop_reason})，耗時 {elapsed:.1f}s，共執行 {total_clicks} 次點擊（猜測 {guess_count} 次） ==="
     print(summary)
     log_event(summary)
 
@@ -729,6 +899,13 @@ def main():
         choices=[m[0] for m in DIRECTION_MODES],
         help="F4 全自動探索方向模式",
     )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        choices=SPEED_PRESETS,
+        help="操作速度倍率 (0.75 / 1.0 / 1.25 / 1.5)",
+    )
     args = parser.parse_args()
 
     if args.test_image:
@@ -739,10 +916,18 @@ def main():
     capture_roi = expand_roi(action_roi, margin=65)
 
     if args.auto_test > 0:
-        auto_play(action_roi, capture_roi, max_seconds=args.auto_test, ignore_flags=True, direction_mode=args.dir or "spiral")
+        auto_play(
+            action_roi,
+            capture_roi,
+            max_seconds=args.auto_test,
+            ignore_flags=True,
+            direction_mode=args.dir or "spiral",
+            speed_mult=args.speed,
+        )
         return
 
     mode_idx = 0
+    speed_idx = SPEED_PRESETS.index(args.speed) if args.speed in SPEED_PRESETS else 1
     if args.dir is not None:
         mode_idx = next((i for i, m in enumerate(DIRECTION_MODES) if m[0] == args.dir), 0)
     else:
@@ -764,8 +949,9 @@ def main():
     print(" Infinite Minesweeper 半自動 / 全自動輔助工具")
     print(f" 操作框: X={action_roi['left']}, Y={action_roi['top']}, {action_roi['width']}x{action_roi['height']}")
     print(f" 辨識區: X={capture_roi['left']}, Y={capture_roi['top']}, {capture_roi['width']}x{capture_roi['height']}")
-    print(f" 目前 F4 方向: {DIRECTION_MODES[mode_idx][1]}")
+    print(f" 目前 F4 方向: {DIRECTION_MODES[mode_idx][1]} | 速度: {SPEED_PRESETS[speed_idx]:.2g}x")
     print("----------------------------------------------")
+    print(" [F2] 切換 F4 速度倍率（0.75x / 1x / 1.25x / 1.5x）")
     print(" [F3] 切換 F4 探索方向（螺旋 / 右 / 左 / 上 / 下）")
     print(" [F4] 全自動模式：解題＋自動移動視角＋低機率破局")
     print(" [F5] 隱藏 / 顯示螢幕上的雙層框")
@@ -779,7 +965,15 @@ def main():
         if keyboard.is_pressed("f9"):
             print("已按 F9，程式結束。")
             break
-        if keyboard.is_pressed("f3"):
+        if keyboard.is_pressed("f2"):
+            speed_idx = (speed_idx + 1) % len(SPEED_PRESETS)
+            print(f"[速度切換] 目前 F4 速度倍率: {SPEED_PRESETS[speed_idx]:.2g}x")
+            try:
+                winsound.Beep(750, 40)
+            except Exception:
+                pass
+            time.sleep(0.35)
+        elif keyboard.is_pressed("f3"):
             mode_idx = (mode_idx + 1) % len(DIRECTION_MODES)
             cur_label = DIRECTION_MODES[mode_idx][1]
             overlay.set_mode_label(cur_label)
@@ -790,7 +984,13 @@ def main():
                 pass
             time.sleep(0.35)
         elif keyboard.is_pressed("f4"):
-            auto_play(action_roi, capture_roi, ignore_flags=True, direction_mode=DIRECTION_MODES[mode_idx][0])
+            auto_play(
+                action_roi,
+                capture_roi,
+                ignore_flags=True,
+                direction_mode=DIRECTION_MODES[mode_idx][0],
+                speed_mult=SPEED_PRESETS[speed_idx],
+            )
             time.sleep(0.4)
         elif keyboard.is_pressed("f5"):
             overlay.toggle()
