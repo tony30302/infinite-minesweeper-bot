@@ -102,18 +102,18 @@ class AutoPlayState:
         self, loop_idx: int, has_features: bool, has_interior_frontier: bool
     ) -> bool:
         """
-        Reset camera anchor only when board has sufficient features AND interior
-        frontier (not just a single edge-clipped strip) for 2 consecutive frames.
+        Reset camera anchor and void recovery counters only when board has
+        sufficient features AND interior frontier for 2 consecutive frames.
         """
-        self.void_pans = 0
-        self.void_backtrack_count = 0
-        self.void_spiral_count = 0
         if has_features and has_interior_frontier:
             self.valid_anchor_streak += 1
             if self.valid_anchor_streak >= 2:
                 self.camera = (0.0, 0.0)
                 self.last_valid_camera = (0.0, 0.0)
                 self.last_valid_loop = loop_idx
+                self.void_pans = 0
+                self.void_backtrack_count = 0
+                self.void_spiral_count = 0
                 return True
         else:
             self.valid_anchor_streak = 0
@@ -750,20 +750,14 @@ def auto_play(
                     last_bot_pos = pyautogui.position()
                     continue
 
-                # Auto-unlock locked chunks (padlocks or visible MINE icons) immediately
-                # so dimmed/faded chunks are restored to full contrast right away.
+                # Auto-unlock locked chunks ONLY when an actual padlock is visible
+                # (old MINE icons remain permanently after unlock and must NOT be clicked!).
                 if unlock_cooldown > 0:
                     unlock_cooldown -= 1
                 unlock_targets = [
                     (lx, ly) for lx, ly, _, _ in meta.get("padlocks", [])
                     if in_action_roi(ox + lx, oy + ly, action_roi)
                 ]
-                if not unlock_targets:
-                    for mr, mc in zip(*np.where(grid == -4)):  # MINE
-                        mcx, mcy = centers[mr][mc]
-                        if in_action_roi(ox + mcx, oy + mcy, action_roi):
-                            unlock_targets.append((mcx, mcy))
-                            break
                 if unlock_cooldown == 0 and unlock_targets:
                     lx, ly = unlock_targets[0]
                     # Prefer an actual UNOPENED cell inside the locked chunk (fallback to padlock center)
