@@ -800,7 +800,7 @@ def auto_play(
                     )
                 elif rush_vec is not None:
                     rx, ry = rush_vec
-                    if frontier:
+                    if frontier and state.no_progress_pans < 3:
                         scored = sorted(
                             frontier,
                             key=lambda rc: (ox + centers[rc[0]][rc[1]][0]) * rx + (oy + centers[rc[0]][rc[1]][1]) * ry,
@@ -816,7 +816,7 @@ def auto_play(
                             vx, vy = rx, ry
                             step_px = overlap_step
                         else:
-                            step_px = max(240, min(int(fdist), overlap_step))
+                            step_px = max(120, min(int(fdist), overlap_step))
                     else:
                         if state.no_progress_pans % 4 == 2:
                             vx, vy = rx + (-ry * 0.45), ry + (rx * 0.45)
@@ -825,7 +825,7 @@ def auto_play(
                         else:
                             vx, vy = rx, ry
                         step_px = overlap_step
-                elif frontier:
+                elif frontier and state.no_progress_pans < 3:
                     fx = sum(ox + centers[r][c][0] for r, c in frontier) / len(frontier)
                     fy = sum(oy + centers[r][c][1] for r, c in frontier) / len(frontier)
                     vx, vy = fx - acx, fy - acy
@@ -834,7 +834,7 @@ def auto_play(
                         vx, vy = next_spiral_dir()
                         step_px = overlap_step
                     else:
-                        step_px = max(240, min(int(fdist), overlap_step))
+                        step_px = max(120, min(int(fdist), overlap_step))
                 else:
                     vx, vy = next_spiral_dir()
                     step_px = overlap_step
