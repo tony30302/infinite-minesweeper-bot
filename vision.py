@@ -8,6 +8,7 @@ EMPTY = 0
 FLAG = -2
 LOCKED = -3
 MINE = -4
+UNKNOWN = -5
 
 # Load canonical 20x18 font-shape templates for digits 1..4 and mine icon if available
 _TMPL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.npz")
@@ -189,6 +190,74 @@ def find_tile_size(img: np.ndarray) -> tuple[float, float, float]:
     return best_ts, best_x0, best_y0
 
 
+def find_phase_only(img: np.ndarray, tile_size: float) -> tuple[float, float]:
+    """
+    Estimate only grid phase (x0, y0) within [0, tile_size) using a locked tile_size.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+    gy = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+    v_lines, h_lines = find_chunk_lines(img)
+    xs_idx = np.arange(len(gx), dtype=np.float32)
+    ys_idx = np.arange(len(gy), dtype=np.float32)
+
+    def best_phase(sig: np.ndarray, idx_arr: np.ndarray, cands, tol: float) -> float:
+        best_s = -1.0
+        best_p = 0.0
+        for p in cands:
+            pm = p % tile_size
+            grid_p = np.round((idx_arr - pm) / tile_size) * tile_size + pm
+            near = np.abs(idx_arr - grid_p) < tol
+            if near.any():
+                s = float(sig[near].mean())
+                if s > best_s:
+                    best_s = s
+                    best_p = float(pm)
+        return best_p
+
+    x_cands = list(v_lines) + list(np.linspace(0, tile_size, 24, endpoint=False))
+    y_cands = list(h_lines) + list(np.linspace(0, tile_size, 24, endpoint=False))
+    x0 = best_phase(gx, xs_idx, x_cands, 1.2)
+    y0 = best_phase(gy, ys_idx, y_cands, 1.2)
+    # Fine 0.25px pass within +-1px
+    x0 = best_phase(gx, xs_idx, np.linspace(x0 - 1.0, x0 + 1.0, 9), 0.9)
+    y0 = best_phase(gy, ys_idx, np.linspace(y0 - 1.0, y0 + 1.0, 9), 0.9)
+    return float(x0), float(y0)
+
+
+def detect_text_masks(img: np.ndarray, tile_size: float) -> list[tuple[int, int, int, int]]:
+    """
+    Detect horizontal UI/toast/countdown/locked text bands (e.g.
+    'Locked — auto-recovers in ...') and return bounding boxes expanded
+    outward by at least one full tile so any occluded/adjacent cells become UNKNOWN.
+    """
+    ih, iw = img.shape[:2]
+    b, g, r = img[:, :, 0].astype(np.int16), img[:, :, 1].astype(np.int16), img[:, :, 2].astype(np.int16)
+    max_c = np.maximum(np.maximum(b, g), r)
+    min_c = np.minimum(np.minimum(b, g), r)
+    # Crisp neutral white/light-gray text pixels
+    white_text = ((min_c >= 185) & ((max_c - min_c) <= 38)).astype(np.uint8) * 255
+
+    kw = max(12, int(round(tile_size * 0.65)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 3))
+    closed = cv2.morphologyEx(white_text, cv2.MORPH_CLOSE, kernel)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed)
+    pad = max(18, int(round(tile_size)))
+    min_w = max(64, int(round(tile_size * 2.4)))
+    max_h = max(44, int(round(tile_size * 1.35)))
+    boxes: list[tuple[int, int, int, int]] = []
+    for i in range(1, num_labels):
+        x, y, w, h, area = stats[i]
+        if w < min_w or h < 6 or h > max_h:
+            continue
+        # Text bands are sparse horizontally (not solid white UI rectangles)
+        raw_density = float((white_text[y : y + h, x : x + w] > 0).mean())
+        if 0.08 <= raw_density <= 0.65:
+            boxes.append((max(0, x - pad), max(0, y - pad), min(iw, x + w + pad), min(ih, y + h + pad)))
+    return boxes
+
+
 def detect_locked_regions(img: np.ndarray) -> list[tuple[int, int, int, int]]:
     """
     Detect yellow padlock icons from locked chunks and return a list of
@@ -366,21 +435,36 @@ def classify_cell(cell_bgr: np.ndarray) -> int:
         if mine_sc >= 0.72:
             return MINE
 
-    # 5. Otherwise opened empty cell (transparent showing pixel-art map)
+    # 5. Ambiguous white-text / flash / occluded gray cell -> UNKNOWN (never fallback to EMPTY)
+    if white_ratio >= 0.03:
+        return UNKNOWN
+    if is_gray_bg and (std_bgr.mean() >= 28 or red_ratio >= 0.008):
+        return UNKNOWN
+
+    # 6. Otherwise opened empty cell (transparent showing pixel-art map)
     return EMPTY
 
 
-def parse_board(img: np.ndarray, top_margin: int = 44, bottom_margin: int = 44, full_chunks_only: bool = False):
+def parse_board(
+    img: np.ndarray,
+    top_margin: int = 44,
+    bottom_margin: int = 44,
+    full_chunks_only: bool = False,
+    locked_tile_size: float | None = None,
+    return_meta: bool = False,
+):
     """
     Parse the screenshot into a 2D grid of cell states and pixel centers.
-    Masks out top/bottom HUD margins and (optionally) cut-off edge chunks.
-    Returns:
-        grid: 2D numpy int array (rows, cols)
-        centers: 2D list of (cx, cy) pixel coordinates in img
-        tile_size: float
+    If locked_tile_size is provided, locks tile_size to it and only estimates
+    phase (x0, y0) within one tile.
+    Masks out top/bottom HUD margins, locked chunks, and expanded text bands (UNKNOWN).
     """
     h, w = img.shape[:2]
-    tile_size, x0, y0 = find_tile_size(img)
+    if locked_tile_size is not None and locked_tile_size > 0:
+        tile_size = float(locked_tile_size)
+        x0, y0 = find_phase_only(img, tile_size)
+    else:
+        tile_size, x0, y0 = find_tile_size(img)
     chunk_px = tile_size * 8.0
 
     # Determine bounds of complete 8x8 chunks inside the screen
@@ -450,9 +534,11 @@ def parse_board(img: np.ndarray, top_margin: int = 44, bottom_margin: int = 44, 
     grid = np.full((rows, cols), EMPTY, dtype=np.int32)
     centers = [[(0, 0) for _ in range(cols)] for _ in range(rows)]
 
-    # Detect padlocks for locked 8x8 chunks
+    # Detect padlocks for locked 8x8 chunks and expanded text masks (including protruding text)
     padlocks = detect_locked_regions(img)
+    text_masks = detect_text_masks(img, tile_size)
     chunk_px = tile_size * 8.0
+    half_cell = tile_size * 0.5
 
     for ri, py in enumerate(ys):
         for ci, px in enumerate(xs):
@@ -486,11 +572,30 @@ def parse_board(img: np.ndarray, top_margin: int = 44, bottom_margin: int = 44, 
                 grid[ri, ci] = LOCKED
                 continue
 
+            # Check if overlapping any expanded text mask -> UNKNOWN
+            is_text_masked = False
+            for tx1, ty1, tx2, ty2 in text_masks:
+                if (cx + half_cell) >= tx1 and (cx - half_cell) <= tx2 and (cy + half_cell) >= ty1 and (cy - half_cell) <= ty2:
+                    is_text_masked = True
+                    break
+            if is_text_masked:
+                grid[ri, ci] = UNKNOWN
+                continue
+
             x1, y1 = int(round(px)), int(round(py))
             x2, y2 = int(round(px + tile_size)), int(round(py + tile_size))
             cell = img[y1:y2, x1:x2]
             grid[ri, ci] = classify_cell(cell)
 
+    if return_meta:
+        meta = {
+            "x0": float(x0),
+            "y0": float(y0),
+            "unknown_count": int((grid == UNKNOWN).sum()),
+            "text_mask_count": len(text_masks),
+            "locked_count": len(padlocks),
+        }
+        return grid, centers, tile_size, meta
     return grid, centers, tile_size
 
 
@@ -513,6 +618,8 @@ def draw_debug_overlay(
             val = grid[r, c]
             if val == LOCKED:
                 cv2.rectangle(vis, (cx - half, cy - half), (cx + half, cy + half), (60, 60, 60), 1)
+            elif val == UNKNOWN:
+                cv2.rectangle(vis, (cx - half, cy - half), (cx + half, cy + half), (0, 215, 255), 1)
             elif val == UNOPENED:
                 cv2.circle(vis, (cx, cy), 2, (200, 200, 200), -1)
             elif val == FLAG:

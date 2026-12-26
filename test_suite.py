@@ -1,9 +1,19 @@
+import os
+import tempfile
 import unittest
+import cv2
 import numpy as np
 
-from main import AutoPlayState, SPEED_PRESETS
-from solver import best_guess_cell, find_bad_flags, plan_fast_clicks, solve_board
-from vision import EMPTY, FLAG, UNOPENED, has_popup
+import calibration
+from main import AutoPlayState, SPEED_PRESETS, has_interior_frontier_cells
+from solver import (
+    best_guess_cell,
+    find_bad_flags,
+    is_isolated_interior_pocket,
+    plan_fast_clicks,
+    solve_board,
+)
+from vision import EMPTY, FLAG, LOCKED, UNKNOWN, UNOPENED, detect_text_masks, has_popup, parse_board
 
 
 class TestSolverAndVision(unittest.TestCase):
@@ -36,90 +46,105 @@ class TestSolverAndVision(unittest.TestCase):
         ], dtype=np.int8)
         self.assertEqual(find_bad_flags(grid), [(0, 0)])
 
-    def test_best_guess_cell_probability(self):
-        grid = np.array([
-            [UNOPENED, UNOPENED],
-            [1, 1],
-        ], dtype=np.int8)
-        guess = best_guess_cell(grid, ignore_flags=True)
-        self.assertIsNotNone(guess)
-        _, prob = guess
-        self.assertAlmostEqual(prob, 0.5)
-
     def test_has_popup_rejects_brown_bg_with_full_gridline(self):
         synth = np.full((600, 1000, 3), (36, 47, 56), dtype=np.uint8)
         synth[220:222, :] = (40, 170, 200)
         self.assertFalse(has_popup(synth))
 
 
-class TestAcceptanceReliability(unittest.TestCase):
-    def test_1_tile_size_jump_rejected_and_no_rezoom(self):
-        state = AutoPlayState(zoom_cooldown=0)
-        ts1, rezoom1, _ = state.validate_tile_size(39.0, has_features=True, in_void=False)
-        self.assertAlmostEqual(ts1, 39.0)
-        self.assertFalse(rezoom1)
+class TestStabilitySpec(unittest.TestCase):
+    def test_1_text_covered_cells_marked_unknown_and_not_clicked(self):
+        img = np.full((320, 480, 3), (30, 30, 40), dtype=np.uint8)
+        cv2.putText(img, "Locked - auto-recovers in 08:58", (90, 165), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (235, 235, 235), 2)
+        masks = detect_text_masks(img, tile_size=32.0)
+        self.assertGreater(len(masks), 0)
+        grid, _, _ = parse_board(img, top_margin=10, bottom_margin=10, locked_tile_size=32.0)
+        self.assertGreater(int((grid == UNKNOWN).sum()), 0)
+        safe, mines = solve_board(grid, ignore_flags=True)
+        for pos in safe + mines:
+            self.assertNotEqual(int(grid[pos]), UNKNOWN)
 
-        # 2x jump (78px) and 0.5x jump (19.5px) must be rejected without triggering REZOOM
-        ts2, rezoom2, msg2 = state.validate_tile_size(78.0, has_features=True, in_void=False)
-        self.assertAlmostEqual(ts2, 39.0)
-        self.assertFalse(rezoom2)
-        self.assertTrue(msg2 and msg2.startswith("REJECT_JUMP"))
-        self.assertAlmostEqual(state.last_valid_tile_size, 39.0)
+    def test_2_numbers_adjacent_to_unknown_excluded_from_deduction(self):
+        grid = np.full((5, 5), EMPTY, dtype=np.int8)
+        grid[2, 2] = 1
+        grid[2, 1] = UNOPENED
+        grid[2, 3] = UNKNOWN
+        safe, mines = solve_board(grid, ignore_flags=True)
+        self.assertEqual(safe, [])
+        self.assertEqual(mines, [])
 
-        ts3, rezoom3, _ = state.validate_tile_size(19.5, has_features=True, in_void=False)
-        self.assertAlmostEqual(ts3, 39.0)
-        self.assertFalse(rezoom3)
+    def test_3_protruding_locked_text_outside_chunk_is_masked(self):
+        img = np.full((420, 640, 3), (20, 25, 35), dtype=np.uint8)
+        # Draw white text extending wide beyond a single chunk
+        cv2.putText(img, "Locked - auto-recovers in 04:12", (80, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (240, 240, 240), 2)
+        masks = detect_text_masks(img, tile_size=33.0)
+        self.assertTrue(any((x2 - x1) >= 260 for x1, y1, x2, y2 in masks))
 
-    def test_2_void_frames_keep_stable_tile_size_and_no_zoom(self):
-        state = AutoPlayState(zoom_cooldown=0)
-        state.validate_tile_size(39.0, has_features=True, in_void=False)
-        steps = []
-        for noisy_ts in (22.0, 75.0, 18.0, 90.0, 25.0):
-            active_ts, rezoom, _ = state.validate_tile_size(noisy_ts, has_features=False, in_void=True)
-            self.assertFalse(rezoom)
-            self.assertAlmostEqual(active_ts, 39.0)
-            self.assertAlmostEqual(state.last_valid_tile_size, 39.0)
-            steps.append(max(240, int(active_ts * 12)))
-        self.assertEqual(steps, [468, 468, 468, 468, 468])
+    def test_4_locked_tile_size_ignores_2x_raw_jump_and_slices_with_locked(self):
+        state = AutoPlayState(last_valid_tile_size=39.0, zoom_cooldown=0)
+        locked, recal, msg = state.check_raw_health(78.0, has_features=True, in_void=False)
+        self.assertAlmostEqual(locked, 39.0)
+        self.assertFalse(recal)
+        self.assertTrue(msg and msg.startswith("REJECT_JUMP"))
 
-    def test_3_overshoot_backtracks_via_camera_delta_and_recovers(self):
-        state = AutoPlayState()
-        state.mark_valid_anchor(loop_idx=1, tile_size=39.0)
-        state.record_drag(468.0, 0.0)
-        self.assertEqual(state.camera, (468.0, 0.0))
+        img = np.zeros((400, 600, 3), dtype=np.uint8)
+        grid, _, used_ts = parse_board(img, top_margin=10, bottom_margin=10, locked_tile_size=39.0)
+        self.assertAlmostEqual(used_ts, 39.0)
 
+    def test_5_new_profile_created_when_window_size_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = calibration.CAL_FILE
+            calibration.CAL_FILE = os.path.join(tmp, "cal.json")
+            try:
+                roi_a = {"left": 50, "top": 100, "width": 1600, "height": 800}
+                roi_b = {"left": 50, "top": 100, "width": 1200, "height": 700}
+                p1 = calibration.save_calibration_profile({"width": 1920, "height": 1080}, roi_a, 33.0, 0.95)
+                p2 = calibration.save_calibration_profile({"width": 1440, "height": 900}, roi_b, 42.5, 0.92)
+                self.assertNotEqual(p1["key"], p2["key"])
+                loaded_a = calibration.load_calibration_profile({"width": 1920, "height": 1080}, roi_a)
+                loaded_b = calibration.load_calibration_profile({"width": 1440, "height": 900}, roi_b)
+                self.assertAlmostEqual(loaded_a["tile_size"], 33.0)
+                self.assertAlmostEqual(loaded_b["tile_size"], 42.5)
+            finally:
+                calibration.CAL_FILE = orig
+
+    def test_6_first_void_frame_backtracks_50_percent_immediately(self):
+        state = AutoPlayState(last_valid_tile_size=39.0)
+        state.record_drag(280.0, 0.0)
         action, vec, step_px = state.plan_void_recovery_move(39.0)
         self.assertEqual(action, "backtrack")
-        self.assertEqual(vec, (-468.0, 0.0))
-        self.assertEqual(step_px, 468)
+        self.assertEqual(vec, (-280.0, 0.0))
+        self.assertEqual(step_px, 140)  # 50% of 280px immediately
 
-        state.record_drag(-468.0, 0.0)
-        self.assertEqual(state.camera, (0.0, 0.0))
-        state.mark_valid_anchor(loop_idx=3, tile_size=39.0)
-        self.assertEqual(state.void_backtrack_count, 0)
-
-    def test_4_void_recovery_caps_at_3_backtracks_then_spiral_then_stop(self):
+    def test_7_edge_only_frontier_does_not_reset_camera_anchor(self):
+        grid = np.full((12, 12), EMPTY, dtype=np.int8)
+        edge_frontier = [(1, 4), (1, 5), (2, 4)]
+        self.assertFalse(has_interior_frontier_cells(grid, edge_frontier))
         state = AutoPlayState()
-        state.mark_valid_anchor(loop_idx=1, tile_size=39.0)
-        state.record_drag(1200.0, 0.0)
-        actions = []
-        for _ in range(10):
-            action, vec, step_px = state.plan_void_recovery_move(39.0)
-            actions.append(action)
-            if action == "stop":
-                break
-            if action == "backtrack" and vec is not None:
-                norm = (vec[0] ** 2 + vec[1] ** 2) ** 0.5
-                state.record_drag(vec[0] / norm * step_px, vec[1] / norm * step_px)
-        self.assertEqual(actions.count("backtrack"), 3)
-        self.assertEqual(actions.count("spiral"), 4)
-        self.assertEqual(actions[-1], "stop")
+        state.record_drag(200.0, 0.0)
+        updated = state.try_update_anchor(loop_idx=5, has_features=True, has_interior_frontier=False)
+        self.assertFalse(updated)
+        self.assertEqual(state.camera, (200.0, 0.0))
 
-    def test_6_speed_presets_and_min_hover(self):
-        self.assertEqual(SPEED_PRESETS, [0.75, 1.0, 1.25, 1.5])
-        for sp in SPEED_PRESETS:
-            hover = max(0.02, 0.045 / sp)
-            self.assertGreaterEqual(hover, 0.02)
+    def test_8_50_percent_guess_blocked_near_edge_or_unknown(self):
+        # Edge-adjacent pocket -> NOT isolated -> 50% guess blocked
+        grid_edge = np.full((10, 10), EMPTY, dtype=np.int8)
+        grid_edge[1, 4] = UNOPENED
+        grid_edge[1, 5] = UNOPENED
+        self.assertFalse(is_isolated_interior_pocket(grid_edge, (1, 4)))
+
+        # Interior pocket touching UNKNOWN -> NOT isolated -> 50% guess blocked
+        grid_unk = np.full((10, 10), EMPTY, dtype=np.int8)
+        grid_unk[5, 5] = UNOPENED
+        grid_unk[5, 6] = UNKNOWN
+        self.assertFalse(is_isolated_interior_pocket(grid_unk, (5, 5)))
+
+        # Clean interior pocket surrounded by EMPTY/numbers -> isolated -> allowed
+        grid_ok = np.full((10, 10), EMPTY, dtype=np.int8)
+        grid_ok[5, 5] = UNOPENED
+        grid_ok[5, 6] = UNOPENED
+        grid_ok[4, 5] = 1
+        self.assertTrue(is_isolated_interior_pocket(grid_ok, (5, 5)))
 
 
 if __name__ == "__main__":

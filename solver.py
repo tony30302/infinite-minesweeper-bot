@@ -1,6 +1,6 @@
 from collections import defaultdict
 import numpy as np
-from vision import UNOPENED, FLAG, LOCKED, MINE
+from vision import UNOPENED, FLAG, LOCKED, MINE, UNKNOWN
 
 
 def get_neighbors(r: int, c: int, rows: int, cols: int):
@@ -47,7 +47,7 @@ def solve_board(
                 has_locked = False
                 for nr, nc in get_neighbors(r, c, rows, cols):
                     nv = int(work[nr, nc])
-                    if nv == LOCKED:
+                    if nv in (LOCKED, UNKNOWN):
                         has_locked = True
                         break
                     if nv == UNOPENED:
@@ -84,7 +84,7 @@ def solve_board(
             has_locked = False
             for nr, nc in get_neighbors(r, c, rows, cols):
                 nv = int(work[nr, nc])
-                if nv == LOCKED:
+                if nv in (LOCKED, UNKNOWN):
                     has_locked = True
                     break
                 if nv == UNOPENED and (nr, nc) not in safe_set:
@@ -234,7 +234,7 @@ def best_guess_cell(grid: np.ndarray, ignore_flags: bool = True) -> tuple[tuple[
             has_locked = False
             for nr, nc in get_neighbors(r, c, rows, cols):
                 nv = int(work[nr, nc])
-                if nv == LOCKED:
+                if nv in (LOCKED, UNKNOWN):
                     has_locked = True
                     break
                 if nv == UNOPENED:
@@ -357,12 +357,49 @@ def find_frontier_cells(grid: np.ndarray) -> list[tuple[int, int]]:
             if not (1 <= val <= 8):
                 continue
             nbrs = list(get_neighbors(r, c, rows, cols))
-            if any(int(grid[nr, nc]) == LOCKED for nr, nc in nbrs):
+            if any(int(grid[nr, nc]) in (LOCKED, UNKNOWN) for nr, nc in nbrs):
                 continue
             for nr, nc in nbrs:
                 if int(grid[nr, nc]) == UNOPENED:
                     frontier.add((nr, nc))
     return sorted(frontier)
+
+
+def is_isolated_interior_pocket(
+    grid: np.ndarray,
+    target_pos: tuple[int, int],
+    in_roi_fn=None,
+    max_cells: int = 8,
+) -> bool:
+    """
+    Return True only if target_pos belongs to a small UNOPENED pocket (<= max_cells)
+    surrounded by revealed/locked cells inside the board, NOT touching screen/ROI
+    edges and NOT touching any UNKNOWN cell.
+    """
+    rows, cols = grid.shape
+    tr, tc = target_pos
+    if int(grid[tr, tc]) != UNOPENED:
+        return False
+    pocket: set[tuple[int, int]] = {(tr, tc)}
+    stack = [(tr, tc)]
+    while stack:
+        r, c = stack.pop()
+        if r <= 2 or r >= rows - 3 or c <= 2 or c >= cols - 3:
+            return False
+        if in_roi_fn is not None and not in_roi_fn(r, c):
+            return False
+        for nr, nc in get_neighbors(r, c, rows, cols):
+            nv = int(grid[nr, nc])
+            if nv == UNKNOWN:
+                return False
+            if in_roi_fn is not None and not in_roi_fn(nr, nc):
+                return False
+            if nv == UNOPENED and (nr, nc) not in pocket:
+                pocket.add((nr, nc))
+                if len(pocket) > max_cells:
+                    return False
+                stack.append((nr, nc))
+    return True
 
 
 def plan_fast_clicks(
@@ -392,13 +429,17 @@ def plan_fast_clicks(
                 continue
             flagged = 0
             unopened = []
+            blocked = False
             for nr, nc in get_neighbors(r, c, rows, cols):
                 nv = int(work[nr, nc])
+                if nv in (LOCKED, UNKNOWN):
+                    blocked = True
+                    break
                 if nv in (FLAG, MINE):
                     flagged += 1
                 elif nv == UNOPENED:
                     unopened.append((nr, nc))
-            if flagged == val and unopened and all(u in uncovered_safe for u in unopened):
+            if not blocked and flagged == val and unopened and all(u in uncovered_safe for u in unopened):
                 candidates.append(((r, c), set(unopened)))
 
     # Sort by most safe cells covered
