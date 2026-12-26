@@ -36,19 +36,22 @@ Launch `啟動輔助.bat` or run `python main.py`, then keep the game in the for
 - **`F8`** — Trust existing flags, open safe cells, and use chording
 - **`F9`** — Emergency stop
 
-## Installation
+## Installation and Usage (Windows)
 
-```bash
+1. Install Python 3 and select **Add Python to PATH** during installation.
+2. Click **Code → Download ZIP** on GitHub, then extract the archive.
+3. Right-click an empty area inside the project folder and select **Open in Terminal**.
+4. Run:
+
+```powershell
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Then run `啟動輔助.bat` or:
+5. Start the game and keep it in the foreground.
+6. Double-click `啟動輔助.bat`.
 
-```bash
-.venv\Scripts\python.exe main.py
-```
+> You do not need to run `activate`. This avoids PowerShell execution-policy errors.
 
 ## Offline tests
 
