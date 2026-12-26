@@ -861,9 +861,17 @@ def auto_play(
                     acx = action_roi["left"] + action_roi["width"] / 2.0
                     acy = action_roi["top"] + action_roi["height"] / 2.0
                     dist_key = lambda rc: (ox + centers[rc[0]][rc[1]][0] - acx) ** 2 + (oy + centers[rc[0]][rc[1]][1] - acy) ** 2
-                    mine_moves.sort(key=dist_key)
+                    mine_coords = list(zip(*np.where(grid == -4)))  # MINE
+                    if mine_coords:
+                        prio_key = lambda rc: (
+                            0 if any(abs(rc[0] - mr) <= 2 and abs(rc[1] - mc) <= 2 for mr, mc in mine_coords) else 1,
+                            dist_key(rc),
+                        )
+                    else:
+                        prio_key = dist_key
+                    mine_moves.sort(key=prio_key)
                     open_clicks, chord_count = plan_roi_open_clicks(grid, centers, ox, oy, action_roi, safe_moves, mine_moves)
-                    open_clicks.sort(key=dist_key)
+                    open_clicks.sort(key=prio_key)
                     print(f"[自動] 格寬={active_ts:.1f}px | 安全格={len(safe_moves)} (點數字x{chord_count}) | 地雷={len(mine_moves)}")
 
                     mine_interrupted = False
@@ -946,6 +954,15 @@ def auto_play(
                 else:
                     state.void_pans = 0
 
+                # Prefer frontier cells near visible MINE icons when panning
+                mine_coords = list(zip(*np.where(grid == -4)))  # MINE
+                mine_frontier = (
+                    [rc for rc in frontier if any(abs(rc[0] - mr) <= 2 and abs(rc[1] - mc) <= 2 for mr, mc in mine_coords)]
+                    if (mine_coords and frontier)
+                    else []
+                )
+                target_frontier = mine_frontier if mine_frontier else frontier
+
                 # Immediate 1st-void backtrack! Do not wait for 2nd blank frame
                 if state.void_pans >= 1 or state.void_backtrack_count > 0 or state.void_spiral_count > 0:
                     action, vec, step_px = state.plan_void_recovery_move(active_ts)
@@ -970,19 +987,22 @@ def auto_play(
                         sign = 1.0 if (state.void_hits_here % 2 == 1) else -1.0
                         vx, vy = -ry * sign, rx * sign
                         step_px = normal_step
-                    elif frontier and state.no_progress_pans < 3:
-                        scored = sorted(
-                            frontier,
-                            key=lambda rc: (ox + centers[rc[0]][rc[1]][0]) * rx + (oy + centers[rc[0]][rc[1]][1]) * ry,
-                            reverse=True,
-                        )
-                        top_k = scored[: max(1, len(scored) * 35 // 100)]
+                    elif target_frontier and state.no_progress_pans < 3:
+                        if mine_frontier:
+                            top_k = mine_frontier
+                        else:
+                            scored = sorted(
+                                target_frontier,
+                                key=lambda rc: (ox + centers[rc[0]][rc[1]][0]) * rx + (oy + centers[rc[0]][rc[1]][1]) * ry,
+                                reverse=True,
+                            )
+                            top_k = scored[: max(1, len(scored) * 35 // 100)]
                         fx = sum(ox + centers[r][c][0] for r, c in top_k) / len(top_k)
                         fy = sum(oy + centers[r][c][1] for r, c in top_k) / len(top_k)
                         vx, vy = fx - acx, fy - acy
                         fdist = (vx ** 2 + vy ** 2) ** 0.5
                         proj = vx * rx + vy * ry
-                        if fdist < 80 or proj < -40:
+                        if fdist < 80 or (proj < -40 and not mine_frontier):
                             vx, vy = rx, ry
                             step_px = shrink_step if state.no_progress_pans >= 1 else normal_step
                         else:
@@ -1001,9 +1021,9 @@ def auto_play(
                         else:
                             vx, vy = rx, ry
                             step_px = normal_step
-                elif frontier and state.no_progress_pans < 3:
-                    fx = sum(ox + centers[r][c][0] for r, c in frontier) / len(frontier)
-                    fy = sum(oy + centers[r][c][1] for r, c in frontier) / len(frontier)
+                elif target_frontier and state.no_progress_pans < 3:
+                    fx = sum(ox + centers[r][c][0] for r, c in target_frontier) / len(target_frontier)
+                    fy = sum(oy + centers[r][c][1] for r, c in target_frontier) / len(target_frontier)
                     vx, vy = fx - acx, fy - acy
                     fdist = (vx ** 2 + vy ** 2) ** 0.5
                     if fdist < 80:
