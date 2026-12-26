@@ -2,6 +2,15 @@
 
 專為 Steam 遊戲 **Infinite Minesweeper** 設計的離線視覺辨識與自動／半自動解題工具（零 API、純本地執行）。
 
+## Watch it play
+
+This solver powers the daily videos on
+**[Minesweeper ASMR](https://www.youtube.com/@InfiniteMinesweeperASMR)**:
+no commentary, just crisp mouse clicks and an ever-expanding board.
+More than **3.4 million tiles** have been opened so far.
+
+Not AI. Just logic, constraints, and probability.
+
 ## 功能與熱鍵
 
 啟動 `啟動輔助.bat`（或 `python main.py`）後，將遊戲保持在前景即可使用以下熱鍵：
