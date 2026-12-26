@@ -575,6 +575,17 @@ def run_calibration_flow(
     if not force:
         prof = load_calibration_profile(win_rect, capture_roi)
         if prof is not None:
+            try:
+                img, _, _ = grab_screen(capture_roi)
+                raw_ts, _, _ = find_tile_size(img)
+                if 24.0 <= raw_ts <= 70.0 and abs(raw_ts - prof["tile_size"]) / max(1.0, prof["tile_size"]) > 0.05:
+                    print(
+                        f"[裝置校準] 目前縮放 ({raw_ts:.1f}px) 與設定檔 ({prof['tile_size']:.1f}px) 不符，自動重新校準..."
+                    )
+                    prof = None
+            except Exception:
+                pass
+        if prof is not None:
             print(f"[裝置校準] 載入既有設定檔: locked_ts={prof['tile_size']:.2f}px (score={prof.get('score', 0):.2f})")
             return prof
 
