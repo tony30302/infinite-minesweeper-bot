@@ -297,23 +297,24 @@ def find_popup_use_ticket_pos(img: np.ndarray) -> tuple[int, int] | None:
     """
     h, w = img.shape[:2]
     b, g, r = img[:, :, 0].astype(np.int16), img[:, :, 1].astype(np.int16), img[:, :, 2].astype(np.int16)
-    brown = (r >= 32) & (r <= 72) & (g >= 25) & (g <= 62) & (b >= 15) & (b <= 52) & (r - b >= 10)
-    center_brown = float(brown[int(h * 0.40) : int(h * 0.60), int(w * 0.38) : int(w * 0.62)].mean())
-    if center_brown < 0.70:
+    brown = (r >= 28) & (r <= 115) & (g >= 20) & (g <= 95) & (b >= 12) & (b <= 75) & (r - b >= 10)
+    center_brown = float(brown[int(h * 0.35) : int(h * 0.65), int(w * 0.38) : int(w * 0.62)].mean())
+    if center_brown < 0.72:
         return None
     gold = (r > 120) & (g > 95) & (b < 90) & (r - b > 50)
-    y0, y1 = int(h * 0.15), int(h * 0.60)
-    row_gold_mid = gold[y0:y1, int(w * 0.35) : int(w * 0.65)].mean(axis=1)
+    y0, y1 = int(h * 0.15), int(h * 0.75)
+    row_gold_mid = gold[y0:y1, int(w * 0.38) : int(w * 0.62)].mean(axis=1)
     row_gold_outer = np.maximum(
         gold[y0:y1, : int(w * 0.20)].mean(axis=1),
         gold[y0:y1, int(w * 0.80) :].mean(axis=1),
     )
-    rows = np.where((row_gold_mid >= 0.65) & (row_gold_outer <= 0.05))[0]
+    rows = np.where((row_gold_mid >= 0.60) & (row_gold_outer <= 0.05))[0]
     if len(rows) == 0:
         return None
     y_top = y0 + int(rows[0])
-    # Title bar height is ~0.09*h (or distance to divider row if detected)
-    title_h = int(rows[-1] - rows[0]) if len(rows) >= 2 and (rows[-1] - rows[0]) >= int(h * 0.05) else max(30, int(h * 0.09))
+    min_th, max_th = max(24, int(h * 0.04)), max(60, int(h * 0.14))
+    div_candidates = [int(r_idx - rows[0]) for r_idx in rows[1:] if min_th <= int(r_idx - rows[0]) <= max_th]
+    title_h = div_candidates[0] if div_candidates else max(30, int(h * 0.085))
     btn_x = w // 2
     btn_y = min(h - 10, int(round(y_top + title_h * 2.75)))
     return btn_x, btn_y
