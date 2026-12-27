@@ -332,7 +332,7 @@ def find_popup_use_ticket_pos(img: np.ndarray) -> tuple[int, int] | None:
             if max_val > best_sc:
                 best_sc = float(max_val)
                 best_pos = (rx0 + max_loc[0] + tw // 2, ry0 + max_loc[1] + th // 2)
-        if best_sc >= 0.65 and best_pos is not None:
+        if best_sc >= 0.75 and best_pos is not None:
             return best_pos
 
     y_top = y0 + int(rows[0])
