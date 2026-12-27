@@ -14,11 +14,14 @@ UNKNOWN = -5
 _TMPL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.npz")
 _DIGIT_TEMPLATES: dict[int, np.ndarray] = {}
 _MINE_TEMPLATE: np.ndarray | None = None
+_USE_TICKET_TEMPLATE: np.ndarray | None = None
 if os.path.exists(_TMPL_PATH):
     with np.load(_TMPL_PATH) as _data:
         for _k in _data.files:
             if _k == "mine":
                 _MINE_TEMPLATE = _data[_k].astype(np.float32)
+            elif _k == "use_ticket":
+                _USE_TICKET_TEMPLATE = _data[_k].astype(np.float32)
             else:
                 _DIGIT_TEMPLATES[int(_k)] = _data[_k].astype(np.float32)
 
@@ -311,6 +314,27 @@ def find_popup_use_ticket_pos(img: np.ndarray) -> tuple[int, int] | None:
     rows = np.where((row_gold_mid >= 0.60) & (row_gold_outer <= 0.05))[0]
     if len(rows) == 0:
         return None
+    if _USE_TICKET_TEMPLATE is not None:
+        rx0, ry0 = int(w * 0.35), int(h * 0.35)
+        rx1, ry1 = int(w * 0.65), int(h * 0.78)
+        roi_gray = cv2.cvtColor(img[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        best_sc = -1.0
+        best_pos: tuple[int, int] | None = None
+        th0, tw0 = _USE_TICKET_TEMPLATE.shape
+        for scale in (0.55, 0.70, 0.85, 1.0, 1.15):
+            tw = max(12, int(round(tw0 * scale)))
+            th = max(6, int(round(th0 * scale)))
+            if th >= roi_gray.shape[0] or tw >= roi_gray.shape[1]:
+                continue
+            t_scaled = cv2.resize(_USE_TICKET_TEMPLATE, (tw, th), interpolation=cv2.INTER_AREA)
+            res = cv2.matchTemplate(roi_gray, t_scaled, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if max_val > best_sc:
+                best_sc = float(max_val)
+                best_pos = (rx0 + max_loc[0] + tw // 2, ry0 + max_loc[1] + th // 2)
+        if best_sc >= 0.65 and best_pos is not None:
+            return best_pos
+
     y_top = y0 + int(rows[0])
     min_th, max_th = max(24, int(h * 0.04)), max(60, int(h * 0.14))
     div_candidates = [int(r_idx - rows[0]) for r_idx in rows[1:] if min_th <= int(r_idx - rows[0]) <= max_th]
